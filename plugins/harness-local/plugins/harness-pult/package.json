@@ -1,0 +1,1 @@
+{"private": true, "type": "module", "scripts": {"test": "node --test --test-isolation=none hooks/answer-blocks.spec.ts hooks/answers.spec.ts hooks/register.spec.ts hooks/manifest.spec.ts"}}

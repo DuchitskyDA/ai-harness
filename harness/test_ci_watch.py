@@ -8,8 +8,6 @@ import subprocess
 import sys
 from pathlib import Path
 
-import pytest
-
 _spec = importlib.util.spec_from_file_location("harness_ci_watch", Path(__file__).resolve().parent / "ci_watch.py")
 assert _spec is not None and _spec.loader is not None
 ci = importlib.util.module_from_spec(_spec)
@@ -121,18 +119,26 @@ def test_missing_sha_resolves_head():
 
 def test_main_passes_full_hash_to_gh(monkeypatch, capsys):
     full = "2f2f961" + "b" * 33
-    gh_calls = []
-    monkeypatch.setattr(ci, "_git", lambda cwd, *args: full)
-    monkeypatch.setattr(ci, "_gh", lambda cwd, *args: gh_calls.append(args) or json.dumps([run()]))
+    calls = []
+
+    def run_cli(argv, **kwargs):
+        calls.append(argv)
+        outputs = {"git": full + "\n", "gh": json.dumps([run()])}
+        return subprocess.CompletedProcess(argv, 0, outputs[argv[0]], "")
+
+    monkeypatch.setattr(subprocess, "run", run_cli)
     assert ci.main(["--cwd", ".", "--sha", "2f2f961"]) == 0
-    assert gh_calls[0][gh_calls[0].index("--commit") + 1] == full
+    git, gh = calls
+    assert git == ["git", "rev-parse", "--verify", "2f2f961^{commit}"]
+    assert gh[0] == "gh" and gh[gh.index("--commit") + 1] == full
+    assert "CI success" in capsys.readouterr().out
 
 
 def test_main_unknown_rev_is_error_without_gh(monkeypatch, capsys):
-    def bad_git(cwd, *args):
-        raise subprocess.CalledProcessError(128, ["git", *args])
+    def bad_git(argv, **kwargs):
+        assert argv[0] == "git"
+        raise subprocess.CalledProcessError(128, argv)
 
-    monkeypatch.setattr(ci, "_git", bad_git)
-    monkeypatch.setattr(ci, "_gh", lambda *args: pytest.fail("gh не нужен"))
+    monkeypatch.setattr(subprocess, "run", bad_git)
     assert ci.main(["--cwd", ".", "--sha", "nosuchrev"]) == 3
     assert capsys.readouterr().out.splitlines()[-1].startswith("CI error: git rev-parse nosuchrev")

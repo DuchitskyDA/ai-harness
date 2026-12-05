@@ -1,4 +1,5 @@
 """Подмена транспорта PresetHook для тестов: ответы Git/Node/Python по argv, без подпроцессов."""
+
 from __future__ import annotations
 
 import hashlib
@@ -65,8 +66,7 @@ class FakeRepo:
             "diff --cached": lambda: done(args, 0, b"".join(p.encode() + b"\0" for p in self.selection)),
             "ls-files --stage": self._ls_stage,
             "ls-files -z": lambda: self._tracked(args[-1]),
-            "cat-file blob": lambda: done(args, 0 if args[2] in self.blobs else 128,
-                                          self.blobs.get(args[2], b"")),
+            "cat-file blob": lambda: done(args, 0 if args[2] in self.blobs else 128, self.blobs.get(args[2], b"")),
         }[key]
         return handler()
 
@@ -93,8 +93,10 @@ class FakeRepo:
 
 def json_tool(result, code=None) -> Tool:
     """Инструмент, отвечающий готовым JSON-массивом (код 1, если нарушения есть)."""
+
     def tool(argv, cwd, stdin):
         return (code if code is not None else (1 if result else 0)), json.dumps(result).encode()
+
     return tool
 
 

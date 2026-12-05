@@ -2,19 +2,17 @@
 
 Каталог `harness/` этого репозитория разворачивается как `~/.harness` — не
 копией, а ссылкой на клон (её создаёт установщик): через `~/.harness`
-адресуются собственные хуки и общий свод. Подключается к Claude Code общий
-процесс работы: готовые роли и скиллы, эпики — файлами `epic.md` в каталоге
-спек. Реализация идёт через
-`Agent(worker)` (Opus 5.5 low: выполнить согласованную спеку и проверить изменённую
-область) или `Agent(mechanical)` (Sonnet 5.5 low: решение дано готовым образцом,
-остаётся однотипная правка); роли — `claude/agents/`.
+доступны хуки, политика и исходники сводов и ролей. Claude Code и Codex
+используют общий процесс. Эпики хранятся в файлах `epic.md` в каталоге спек,
+модели и effort для ролей описывает POLICY, «Роли и модели».
 
 Состав: `install.py` — единственный установщик (бэкап с манифестом,
-`install_files.py`, `hook_spec.py`, `install_repo.py`),
+`install_files.py`, `install_dependencies.py`, `hook_spec.py`, `install_repo.py`),
 `validate_install.py` — read-only сверка, `hooks/` — четыре скрипта на шести событиях
-(SessionStart, Notification, Stop, UserPromptSubmit, SessionEnd), `profiles/codex/` и
-`codex.py` — роли Codex и их запуск, `DIGEST*.md` и `POLICY.md` — свод и политика,
-`presets/` — локальный pre-commit проектов (свой README). Защита — штатный auto mode
+(SessionStart, Notification, Stop, UserPromptSubmit, SessionEnd), `core/` и
+`build_core.py` — исходники и сборка сводов и ролей, `POLICY.md` — полная политика,
+`presets/` — локальный pre-commit проектов (свой README), `ui/` — стенды и карта
+продукта. Защита — штатный auto mode
 Claude Code: правила владельца в `autoMode.soft_deny` шаблона, в `hard_deny` одна
 заглушка, поэтому любой запрет снимается «да» владельца.
 
@@ -25,10 +23,10 @@ Claude Code: правила владельца в `autoMode.soft_deny` шабл�
 
 | Что | Зачем | Проверка |
 |---|---|---|
-| git | worktree для исполнителя, ветки и PR | `git --version` |
+| git | worktree для исполнителя, локальные проверки Git | `git --version` |
 | Python 3.11+ | `install.py` читает `tomllib`, он появился в 3.11 | `python3 --version` |
 | Claude Code CLI | сам хост; установщик берёт из `claude auto-mode defaults` встроенные правила | `claude --version` |
-| Node.js + npm | TS-пресет pre-commit (`presets/ts`) и его тесты | `node --version` |
+| Node.js + npm | пакет `harness/ui`, Playwright MCP | `node --version` |
 | pytest | тесты оснастки | `python3 -m pytest --version` |
 
 Хуки прописываются под ОС: на Windows `python`, на
@@ -40,8 +38,8 @@ macOS `python3`, поэтому отдельный `python` на macOS не ну
 `~/.harness` — это ссылка, а не клон). Установка — один вызов из корня клона:
 
 ```bash
-git clone <url вашей копии репозитория> ~/claude-config-repo
-cd ~/claude-config-repo
+git clone <url-форка> ~/ai-harness
+cd ~/ai-harness
 python3 harness/install.py      # план: печатает, что будет сделано, ничего не пишет
 ./install.sh                    # то же, что python3 -X utf8 -B harness/install.py --apply
 ```
@@ -53,35 +51,36 @@ python3 harness/install.py      # план: печатает, что будет 
 существующий junction при появлении права переводится в symlink); готовая ссылка — без изменений, чужой объект или висячая ссылка по этому пути — отказ с описанием,
 чужое установщик не трогает.
 
-Дальше: своды в `~/.claude/CLAUDE.md` и `~/.codex/AGENTS.md`, роли в
-`~/.claude/agents` и `~/.codex/agents` (прежние роли оснастки снимаются), скиллы
-копиями в `~/.agents/skills` со ссылкой `~/.claude/skills`, ссылки памяти
-проектов, слияние `~/.claude/settings.json` с собственными хуками и снятие
-прежних хуков оснастки там и в `~/.codex/hooks.json`, снятие локального
-`core.hooksPath` клона. В рабочие репозитории ничего не пишется.
+Установщик собирает своды из `core/` в `~/.claude/CLAUDE.md` и `~/.codex/AGENTS.md`,
+а роли в `~/.claude/agents` и `~/.codex/agents`. Прежние роли оснастки снимаются.
+Установщик задаёт `compact_prompt` в `~/.codex/config.toml` и копирует скиллы
+в `~/.agents/skills`, на который указывает `~/.claude/skills`. Он также добавляет свои хуки в `~/.claude/settings.json` и `~/.codex/hooks.json`, снимает прежние
+хуки оснастки и локальный `core.hooksPath` клона, проверяет зависимости.
 
 Перед записью всё сравнивается с желаемым; совпало — записи нет. Изменённое и
 снятое кладётся в `~/.codex/backups/harness-install-<UTC>-<id>/` вместе с
-`manifest.json`, путь печатается в JSON итога.
+`manifest.json`, путь печатается в JSON итога. Восстановление — `SETUP.md`,
+«Восстановление по бэкапу».
 
-Восстановление по бэкапу. В `manifest.json` перечислены операции:
+Языковые серверы и semgrep выключены в шаблоне; прежний `pyright-quiet@harness-local`,
+если он был, установка тоже выключает. Список плагинов — `SETUP.md`.
 
-* `kind: file` или `dir` — прежнее содержимое лежит по пути `backup`; вернуть —
-  скопировать его на место `path` (для каталога — удалить текущий и скопировать
-  каталог целиком);
-* `kind: link` — на месте `path` была ссылка на `target`; вернуть — удалить
-  текущий объект и создать ссылку заново (`New-Item -ItemType SymbolicLink` на Windows,
-  без Developer Mode — `-ItemType Junction`; `ln -s` на macOS);
-* `kind: git-config` — `path` — клон, `values` — прежние значения локального
-  `core.hooksPath`; вернуть — `git -C <клон> config --local core.hooksPath <значение>`.
-
-Файлы, которых до запуска не было, в бэкап не попадают: вернуть — удалить их.
-Автоматического отката нет. Повторный `install.py --apply` после сбоя доводит
-установку без дублей.
-
-Языковые серверы и semgrep выключены в шаблоне. Набор плагинов Claude Code —
-`enabledPlugins` в `claude/settings.example.json`: плагины ставятся отдельно
-(`claude plugin install <имя>@<маркетплейс>`), шаблон только включает или выключает их.
+Мод `harness-pult` (plugins/harness-local/plugins/harness-pult)
+рисует в терминале CLI: полосу над вводом с исполнителями,
+codex и фоновыми задачами; тост и звук при конце исполнителя (`/pult mute`
+выключает звук); значки в строках инструментов (`+новый`, `риск`); плашки `**Ждёт тебя:**`,
+`**Риск:**`, `**Решил за тебя:**` в ответах. Ставить не нужно: `install.py --apply`
+прописывает `CLAUDE_CODE_PLUGIN_DIRS` на каталог мода в клоне, мод грузится в
+каждой новой сессии. Он только рисует и уведомляет, вызовы не решает
+(`POLICY.md`, «Установка и интерфейс»). Проверки мода — из основной сессии:
+`claude plugin validate <каталог мода>`, `claude plugin test <каталог мода>`;
+исполнителям claude CLI закрыт, им — `node --test "<каталог мода>/**/*.spec.ts"`.
+Проверка на macOS после `install.py --apply`: новая сессия `claude` в клоне,
+`/plugin` показывает `harness-pult` среди модов, `/pult` отвечает.
+API модов в раннем доступе и меняется между версиями CLI без предупреждения;
+сломанный мод CLI не роняет, а молча рисует обычный вид. Поэтому после
+обновления Claude Code прогоняй `claude plugin validate` и `claude plugin test`
+на каталоге мода (мод написан под 2.1.296).
 
 Проверка после установки:
 
@@ -97,18 +96,17 @@ python3 -X utf8 -B ~/.harness/validate_install.py   # JSON {"ok": true, ...}, к
 **Windows:** то же самое, но `python` вместо `python3` и `install.ps1` вместо
 `install.sh`; путь — `C:\Users\<вы>\.harness`.
 
-## 2a. Роли Codex
+## 2a. Роли
 
-Роли Codex — `adversarial`, `ops` — запускает главная сессия, adversarial на тикет — его worker:
-`python -X utf8 -B ~/.harness/codex.py --role <роль> --task <файл|-> --cwd <каталог>`
-с профилями `~/.codex/agents/<роль>.toml`; синтаксис и коды выхода — `POLICY.md`,
-«Роли и модели». Роли Claude — субагенты сессии (`claude/agents/`): auditor,
-researcher, worker, mechanical.
+Сборка для Claude даёт профили Markdown, для Codex — TOML. Тело роли берётся
+из `core/roles/`, модель и effort — из поля соответствующего рантайма. Роль
+с полем только для одного рантайма ставится в него. Запуск ролей — по `POLICY.md`,
+«Роли и модели».
 
 ## 3. Обновление
 
 ```bash
-cd ~/claude-config-repo && git pull
+cd ~/ai-harness && git pull
 ./install.sh                    # Windows: powershell -ExecutionPolicy Bypass -File .\install.ps1
 python3 -X utf8 -B harness/validate_install.py
 ```
@@ -116,5 +114,6 @@ python3 -X utf8 -B harness/validate_install.py
 ## 4. Границы
 
 Туннели владельца неприкосновенны: ни установка, ни враппер не трогают сеть,
-адаптеры, маршруты, DNS и клиенты туннеля. Ключи и креденшелы в постановку
-агенту не включают, а дерево агент читает сам.
+адаптеры, маршруты, DNS и VPN-клиенты. AUP Cognition запрещает подавать на
+вход ключи и креденшелы — в постановку их не включают, а дерево агент читает
+сам.

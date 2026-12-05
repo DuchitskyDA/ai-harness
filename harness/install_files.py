@@ -9,10 +9,12 @@ from __future__ import annotations
 import json
 import os
 import shutil
-import sys
+import subprocess
 import time
 import uuid
 from pathlib import Path
+
+from _common import IS_WIN, read_json
 
 
 class UnsafePath(ValueError):
@@ -74,7 +76,7 @@ def make_link(link: Path, target: Path) -> None:
     try:
         os.symlink(target, link, target_is_directory=True)
     except OSError:
-        if sys.platform != "win32":
+        if not IS_WIN:
             raise
         # shortcut: symlink требует режима разработчика; junction - запасная форма той же ссылки
         import _winapi
@@ -162,7 +164,7 @@ class InstallFiles:
         """Сравнить смысл JSON; при равенстве файл не сериализуется заново."""
         if link_target(path) is None and path.is_file():
             try:
-                if json.loads(path.read_bytes().decode("utf-8-sig")) == data:
+                if read_json(path) == data:
                     return False
             except ValueError:
                 pass
@@ -221,3 +223,57 @@ class InstallFiles:
                 json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
             )
         return {"changed": self.changed, "backup": str(self.backup_dir) if self.backup_dir else None}
+
+
+def ensure_harness_root(home: Path, repo: Path, *, files: InstallFiles | None = None) -> None:
+    """~/.harness - ссылка на <checkout>/harness; создать, если нет.
+
+    Правильная ссылка - no-op, кроме junction -> symlink. Реальный каталог, чужая или висячая ссылка -
+    отказ без записи и без обхода цели: данные в нём установщик
+    не переносит и не читает. Клон может лежать вне HOME.
+    """
+    source = repo / "harness"
+    target = home / ".harness"
+    link = link_target(target)
+    if link is not None:
+        if same_path(target.parent / link, source):
+            if files is not None:
+                files.link_directory(target, source)  # junction -> symlink, если право есть
+            return
+        raise ValueError(
+            f"{target} is a link to {link}, not to {source}; move it aside after preparing its data and rerun"
+        )
+    if os.path.lexists(target):
+        raise ValueError(
+            f"{target} exists and is not a link to {source}; move it aside after preparing its data and rerun"
+        )
+    if files is not None:
+        files.link_directory(target, source)
+
+
+def _git(repo: Path, *args: str) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "-C", str(repo), "config", "--local", *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+
+
+def remove_git_hooks(repo: Path, files: InstallFiles) -> bool:
+    """Снять локальный core.hooksPath checkout (pre-push удалён); нет значения - no-op.
+
+    Старые значения уходят в manifest бэкапа. Global/worktree и чужие репозитории не трогаются.
+    """
+    found = _git(repo, "--get-all", "core.hooksPath")
+    if found.returncode == 1 and not found.stdout.strip():
+        return False
+    if found.returncode != 0:
+        raise RuntimeError(f"git config --get-all core.hooksPath exited {found.returncode}")
+    values = [line for line in found.stdout.splitlines() if line]
+    files.record(str(repo), "git-config", key="core.hooksPath", values=values)
+    removed = _git(repo, "--unset-all", "core.hooksPath")
+    if removed.returncode != 0:
+        raise RuntimeError(f"git config --unset-all core.hooksPath exited {removed.returncode}")
+    return True

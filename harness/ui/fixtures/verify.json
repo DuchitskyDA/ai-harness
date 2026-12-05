@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "bead": "demo-1",
+  "project": "demo",
+  "stand": "local",
+  "startedAt": "2026-10-14T09:00:00.000Z",
+  "finishedAt": "2026-10-14T09:02:00.000Z",
+  "results": [
+    {
+      "test": "objects.spec.ts > создаёт объект", "rules": ["R-003"],
+      "scenario": { "feature": "Объекты", "title": "Создание объекта" },
+      "status": "passed", "review": false, "error": null, "shot": null, "trace": null, "durationMs": 1200
+    },
+    {
+      "test": "objects.spec.ts > код объекта", "rules": ["R-001", "R-002"],
+      "scenario": { "feature": "Объекты", "title": "Смена кода" },
+      "status": "failed", "review": false, "error": "ожидался код 42",
+      "shot": "verify/objects-code.png", "trace": "verify/objects-code.zip", "durationMs": 3400
+    },
+    {
+      "test": "api.spec.ts > список объектов", "rules": ["R-004"],
+      "scenario": null,
+      "status": "failed", "review": true, "error": "HTTP 500",
+      "shot": null, "trace": "verify/api-list.zip", "durationMs": 80
+    }
+  ]
+}

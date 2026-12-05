@@ -6,16 +6,31 @@ import json
 import os
 import re
 import sys
+from pathlib import Path
+
+# The installed ~/.harness directory links to the checkout's harness directory.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from harness.lessons import lesson_index
+from harness.metrics_health import session_digest
 
 CARD = "Оснастка harness активна. Правила: ~/.claude/CLAUDE.md и ~/.harness/POLICY.md."
+CODEX_CARD = "Оснастка harness активна. Правила: ~/.codex/AGENTS.md и ~/.harness/POLICY.md."
 SESSION_ID_PATTERN = "[A-Za-z0-9-]+"
+CONTEXT_LIMIT = 9000
 
 
-def _read() -> object:
+def _is_codex(payload: dict) -> bool:
+    return isinstance(payload.get("model"), str) and isinstance(payload.get("permission_mode"), str)
+
+
+def _append_digest(card: str) -> str:
     try:
-        return json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
-    except (ValueError, RecursionError):
-        return None
+        digest = session_digest()
+    except (OSError, ValueError):
+        return card
+    if digest and len(card) + 1 + len(digest) <= CONTEXT_LIMIT:
+        return f"{card}\n{digest}"
+    return card
 
 
 def handle(payload: dict) -> dict | None:
@@ -25,7 +40,13 @@ def handle(payload: dict) -> dict | None:
         and isinstance(sid, str)
         and re.fullmatch(SESSION_ID_PATTERN, sid)
     )
-    return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": CARD}} if ok else None
+    if not ok:
+        return None
+    card = CODEX_CARD if _is_codex(payload) else CARD
+    head = _append_digest(card)
+    indexes = lesson_index(payload.get("cwd"), max(0, CONTEXT_LIMIT - len(head) - 2))
+    context = f"{head}\n\n{indexes}" if indexes else head
+    return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": context}}
 
 
 def persist_session(session_id: str, env_file: str | None) -> bool:
@@ -41,12 +62,18 @@ def persist_session(session_id: str, env_file: str | None) -> bool:
 
 
 def main() -> int:
-    payload = _read()
+    try:
+        payload = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
+    except (ValueError, RecursionError):
+        payload = None
     card = handle(payload) if isinstance(payload, dict) else None
     if card is None or not isinstance(payload, dict):
         print("harness hooks: invalid input", file=sys.stderr)
         return 0
-    if not persist_session(payload["session_id"], os.environ.get("CLAUDE_ENV_FILE")):
+    env_file = os.environ.get("CLAUDE_ENV_FILE")
+    # Codex передаёт режим и модель в SessionStart, а id для команд задаёт сам.
+    codex = env_file is None and _is_codex(payload)
+    if not codex and not persist_session(payload["session_id"], env_file):
         print("harness hooks: session export unavailable", file=sys.stderr)
     sys.stdout.buffer.write((json.dumps(card, ensure_ascii=False) + "\n").encode("utf-8"))  # LF и на Windows
     return 0

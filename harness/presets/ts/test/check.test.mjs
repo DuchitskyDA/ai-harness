@@ -6,8 +6,8 @@ import path from 'node:path';
 
 const pkg = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const adapter = path.join(pkg, 'check.mjs');
-const FOUR = 'export function f(a, b, c, d) { return a + b + c + d; }\n';
-const THREE = 'export function f(a, b, c) { return a + b + c; }\n';
+const SIX = 'export function f(a, b, c, d, e, f) { return a; }\n';
+const FIVE = 'export function f(a, b, c, d, e) { return a; }\n';
 
 async function api() {
   assert.ok(existsSync(adapter), 'нет адаптера ts/check.mjs');
@@ -16,18 +16,18 @@ async function api() {
 
 test('fallback: чистый файл без нарушений', async () => {
   const { checkSources } = await api();
-  assert.deepEqual(await checkSources([{ path: 'src/a.ts', source: THREE }], { cwd: pkg }), []);
+  assert.deepEqual(await checkSources([{ path: 'src/a.ts', source: FIVE }], { cwd: pkg }), []);
 });
 
-test('fallback: четыре параметра - нарушение base', async () => {
+test('fallback: шесть параметров - нарушение base', async () => {
   const { checkSources } = await api();
-  const found = await checkSources([{ path: 'src/a.ts', source: FOUR }], { cwd: pkg });
+  const found = await checkSources([{ path: 'src/a.ts', source: SIX }], { cwd: pkg });
   assert.deepEqual(found.map((v) => [v.path, v.line, v.rule]), [['src/a.ts', 1, 'harness/max-params']]);
 });
 
 test('eslint-disable и oxlint-disable не скрывают нарушение', async () => {
   const { checkSources } = await api();
-  const source = `/* eslint-disable */\n/* oxlint-disable */\n// eslint-disable-next-line harness/max-params\n${FOUR}`;
+  const source = `/* eslint-disable */\n/* oxlint-disable */\n// eslint-disable-next-line harness/max-params\n${SIX}`;
   const found = await checkSources([{ path: 'a.mts', source }], { cwd: pkg });
   assert.deepEqual(found.map((v) => v.rule), ['harness/max-params']);
 });
@@ -46,7 +46,7 @@ test('пустой набор - пустой результат', async () => {
 
 test('нарушения отсортированы по пути и строке', async () => {
   const { checkSources } = await api();
-  const files = [{ path: 'b.ts', source: FOUR }, { path: 'a.tsx', source: `\n${FOUR}` }];
+  const files = [{ path: 'b.ts', source: SIX }, { path: 'a.tsx', source: `\n${SIX}` }];
   const found = await checkSources(files, { cwd: pkg });
   assert.deepEqual(found.map((v) => [v.path, v.line]), [['a.tsx', 2], ['b.ts', 1]]);
 });
@@ -55,11 +55,20 @@ test('раскладка: свой пресет в dir, остальное бе�
   const { checkSources } = await api();
   const layout = [{ dir: 'apps/api', preset: 'backend' }];
   const files = [
-    { path: 'apps/api/src/orders.controller.ts', source: "import { R } from './orders.repository';\n" },
-    { path: 'web/a.ts', source: FOUR },
+    { path: 'apps/api/src/orders.repository.ts', source: "import { S } from './orders.service';\n" },
+    { path: 'web/a.ts', source: SIX },
   ];
   const found = await checkSources(files, { cwd: pkg, layout });
-  assert.deepEqual(found.map((v) => [v.path, v.rule]), [['apps/api/src/orders.controller.ts', 'harness/layer-import']]);
+  assert.deepEqual(found.map((v) => [v.path, v.rule]), [['apps/api/src/orders.repository.ts', 'harness/layer-import']]);
+});
+
+test('раскладка проекта-app может явно выключить оба прежних правила', async () => {
+  const { checkSources } = await api();
+  const testRules = { 'harness/one-render-per-test': 'off', 'harness/no-loop-in-test': 'off' };
+  const layout = [{ dir: 'apps/web', preset: 'reactFsd', options: { testRules } }];
+  const source = "test('x', () => { for (const x of xs) expect(x).toBe(1); render(<A/>); render(<B/>); });";
+  const files = [{ path: 'apps/web/src/a.test.tsx', source }];
+  assert.deepEqual(await checkSources(files, { cwd: pkg, layout }), []);
 });
 
 const invalid = [
@@ -97,9 +106,21 @@ test('CLI: коды и пустой stdout при ошибке', async () => {
 test('CLI: нарушение даёт код 1 и JSON-массив, --layout применяется', async () => {
   const { runCli } = await api();
   const layout = JSON.stringify([{ dir: 'src', preset: 'base' }]);
-  const result = await runCli(['--cwd', pkg, '--layout', layout], JSON.stringify({ files: [{ path: 'src/a.ts', source: FOUR }] }));
+  const result = await runCli(['--cwd', pkg, '--layout', layout], JSON.stringify({ files: [{ path: 'src/a.ts', source: SIX }] }));
   assert.equal(result.code, 1);
   assert.deepEqual(JSON.parse(result.stdout).map((v) => v.rule), ['harness/max-params']);
+});
+
+test('CLI: диагностики новых правил содержат путь, строку и имя для baseline-ratchet', async () => {
+  const { runCli } = await api();
+  const source = "vi.mock('./orders.service');\nreadFile('src/orders.service.ts');";
+  const files = [{ path: 'src/a.test.ts', source }];
+  const result = await runCli(['--cwd', pkg], JSON.stringify({ files }));
+  assert.equal(result.code, 1);
+  assert.deepEqual(JSON.parse(result.stdout).map((v) => [v.path, v.line, v.rule]), [
+    ['src/a.test.ts', 1, 'harness/no-internal-mock'],
+    ['src/a.test.ts', 2, 'harness/no-source-regex-test'],
+  ]);
 });
 
 test('ruleId: имена oxlint приводятся к прежним', async () => {

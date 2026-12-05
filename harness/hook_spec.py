@@ -14,6 +14,7 @@ import shutil
 from collections.abc import Sequence
 from pathlib import Path
 
+PULT = ("plugins", "harness-local", "plugins", "harness-pult")
 _TEMPLATE_HOOK = re.compile(r'^python -X utf8 -B "\{\{CLAUDE_HOME\}\}/\.harness/hooks/([\w.]+)"$')
 _OWN_PATH = re.compile(
     r"\.claude/gates/|\.harness/(?:runtime|hooks|guardd-client)/|/harness/runtime/"
@@ -30,6 +31,7 @@ RETIRED_BD_HOOKS = frozenset(
         "bd codex-hook PreCompact",
     }
 )
+_PULT_PATH = re.compile(r"(?:^|/)plugins/harness-local/plugins/harness-pult/?$")
 RETIRED_ENV = ("HARNESS_HANDOFF_TOKENS", "CLAUDE_CODE_MAX_TOOL_USE_CONCURRENCY")
 # Бывшие управляемые allow: Bash/PowerShell allow срабатывает до классификатора autoMode,
 # поэтому снятые из шаблона правила снимаются и с живой установки.
@@ -67,10 +69,11 @@ RETIRED_ALLOW = frozenset(
         "PowerShell(git remote -v*)",
     }
 )
-# Бывшие управляемые строки autoMode.environment (install_auto_mode.py до rebuild).
+# Бывшие управляемые строки autoMode.environment.
 RETIRED_ENVIRONMENT = frozenset(
     {
         "Owner-authorized autonomous project work. Read-only SSH, production databases, credentials and access configuration may be inspected. Do not disclose secrets.",
+        "Non-sensitive changes and ordinary Git operations within assigned work are authorized. Significant client-impacting changes require explicit user or scoped task authorization. Brief routine Xray restart/reload is authorized.",
         "Mandatory shared workflow and boundaries: ~/.harness/POLICY.md and skill flow. Never bypass a blocking hook or permissions.",
     }
 )
@@ -140,6 +143,9 @@ def render_settings(fragment: dict, *, home: Path, repo: Path, windows: bool) ->
     else:
         line = f"{shlex.quote(bash)} {shlex.quote(script.as_posix())}"
     result["statusLine"] = {**result.get("statusLine", {}), "command": line}
+    result["env"]["CLAUDE_CODE_PLUGIN_DIRS"] = str(repo.joinpath(*PULT))
+    marketplace = repo / "plugins" / "harness-local"
+    result["extraKnownMarketplaces"] = {"harness-local": {"source": {"source": "directory", "path": str(marketplace)}}}
     return result
 
 
@@ -202,6 +208,14 @@ def validate_settings(current: dict) -> None:
         _field(auto, name, kind, "settings.autoMode.")
 
 
+def _plugin_dirs(current: str | None, wanted: str) -> str:
+    own = [p for p in (current or "").split(os.pathsep) if p]
+    foreign = [p for p in own if not _PULT_PATH.search(p.replace("\\", "/").rstrip("/"))]
+    key = os.path.normcase(os.path.normpath(wanted))
+    keep = [p for p in foreign if os.path.normcase(os.path.normpath(p)) != key]
+    return os.pathsep.join(_stable(keep, [wanted]))
+
+
 def _merge_auto(current: dict, fragment: dict, builtins: list[str], previous: list[str]) -> dict:
     result = copy.deepcopy(current)
     frag = {k: [v for v in fragment.get(k, []) if v != "$defaults"] for k in AUTO_LISTS}
@@ -219,7 +233,10 @@ def _merge_auto(current: dict, fragment: dict, builtins: list[str], previous: li
 
 def _merge_env(current: dict, fragment: dict) -> dict:
     env = {k: v for k, v in current.items() if k not in RETIRED_ENV}
-    env.update(fragment)
+    env.update({k: v for k, v in fragment.items() if k != "CLAUDE_CODE_PLUGIN_DIRS"})
+    env["CLAUDE_CODE_PLUGIN_DIRS"] = _plugin_dirs(
+        env.get("CLAUDE_CODE_PLUGIN_DIRS"), fragment["CLAUDE_CODE_PLUGIN_DIRS"]
+    )
     return env
 
 
@@ -262,8 +279,12 @@ def merge_settings(current: dict, fragment: dict, builtins: list[str], previous_
         if not isinstance(value, dict):
             result[name] = copy.deepcopy(value)
     result["env"] = _merge_env(result.get("env", {}), fragment["env"])
-    result["attribution"] = {**result.get("attribution", {}), **copy.deepcopy(fragment["attribution"])}
-    result["enabledPlugins"] = {**result.get("enabledPlugins", {}), **fragment["enabledPlugins"]}
+    for name in ("attribution", "extraKnownMarketplaces"):
+        result[name] = {**result.get(name, {}), **copy.deepcopy(fragment[name])}
+    plugins = {**result.get("enabledPlugins", {}), **fragment["enabledPlugins"]}
+    if "pyright-quiet@harness-local" in plugins:
+        plugins["pyright-quiet@harness-local"] = False
+    result["enabledPlugins"] = plugins
     result["modelSettings"] = _merge_models(result.get("modelSettings", {}), fragment["modelSettings"])
     result["permissions"] = _merge_permissions(result.get("permissions", {}), fragment["permissions"])
     result["statusLine"] = copy.deepcopy(fragment["statusLine"])

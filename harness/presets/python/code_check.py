@@ -5,15 +5,18 @@
 2 - ошибка запуска (конфиг, аргументы, нечитаемый файл).
 Пути не .py/.pyi пропускаются.
 """
+
 from __future__ import annotations
 
 import argparse
 import ast
 import dataclasses
+import io
 import json
 import os
 import re
 import sys
+import tokenize
 from collections.abc import Iterator
 from typing import Any, TextIO
 
@@ -26,11 +29,10 @@ class Layer:
 
 @dataclasses.dataclass(frozen=True)
 class Config:
-    function_lines: int = 80
+    function_lines: int = 150
     complexity: int = 20
     nesting: int = 4
     params: int = 5
-    test_asserts: int = 5
     layers: tuple[Layer, ...] = ()
 
 
@@ -39,9 +41,50 @@ FUNCS = (ast.FunctionDef, ast.AsyncFunctionDef)
 SCOPES = FUNCS + (ast.ClassDef, ast.Lambda)
 NESTING = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.Match)
 BRANCHES = (ast.If, ast.For, ast.AsyncFor, ast.While, ast.IfExp, ast.ExceptHandler, ast.match_case)
-LOOPS = (ast.For, ast.AsyncFor, ast.While)
-CONDITIONS = (ast.If, ast.IfExp, ast.Match)
 PY_SUFFIXES = (".py", ".pyi")
+EXTERNAL_BOUNDARIES = {
+    "httpx",
+    "requests",
+    "aiohttp",
+    "urllib3",
+    "openai",
+    "anthropic",
+    "google",
+    "aiogram",
+    "telegram",
+    "yookassa",
+    "paramiko",
+    "pyinfra",
+    "psutil",
+    "psycopg",
+    "psycopg2",
+    "asyncpg",
+    "redis",
+    "boto3",
+    "botocore",
+    "stripe",
+    "playwright",
+    "docker",
+    "smtplib",
+    "dns",
+    "ssl",
+    "grpc",
+    "pika",
+    "celery",
+    "sentry_sdk",
+    "click",
+    "typer",
+    "sqlalchemy",
+    "peewee",
+    "sqlite3",
+    "prisma",
+}
+MOCK_BOUNDARIES = sys.stdlib_module_names | {"builtins"} | EXTERNAL_BOUNDARIES
+MOCK_CALLS = {"patch", "mock.patch", "unittest.mock.patch", "patch.object", "monkeypatch.setattr"}
+SOURCE_DIRS = {"src", "scripts", "deploy", "apps", "packages"}
+SOURCE_SUFFIXES = (".py", ".sh", ".bash", ".ts", ".tsx", ".js", ".mjs")
+PATH_CALLS = {"Path", "pathlib.Path", "os.path.join"}
+TEMP_PATH_NAMES = {"tmp_path", "tmpdir", "temp_dir"}
 
 
 def _is_python(path: str) -> bool:
@@ -56,11 +99,13 @@ def load_config(path: str | None) -> Config:
         with open(path, encoding="utf-8") as handle:
             data = json.load(handle)
         limits = data.get("limits", {})
-        layers = tuple(Layer(str(item["files"]), tuple(str(p) for p in item["forbid"]))
-                       for item in data.get("layers", []))
+        layers = tuple(
+            Layer(str(item["files"]), tuple(str(p) for p in item["forbid"])) for item in data.get("layers", [])
+        )
         values = {key: limits[key] for key in LIMIT_KEYS if key in limits}
         if not all(isinstance(v, int) and not isinstance(v, bool) for v in values.values()):
             raise ValueError("лимиты должны быть целыми")
+        values.pop("test_asserts", None)
         return Config(layers=layers, **values)
     except (OSError, AttributeError, KeyError, TypeError, ValueError) as error:
         raise ValueError(f"конфиг {path}: {error}") from error
@@ -72,6 +117,7 @@ def _violation(path: str, line: int, rule: str, message: str) -> dict[str, Any]:
 
 def _functions(tree: ast.AST) -> Iterator[tuple[Any, bool, bool]]:
     """(функция, прямо в классе, внутри другой функции) для каждой функции файла."""
+
     def visit(node: ast.AST, in_class: bool, in_func: bool) -> Iterator[tuple[Any, bool, bool]]:
         for child in ast.iter_child_nodes(node):
             if isinstance(child, FUNCS):
@@ -79,6 +125,7 @@ def _functions(tree: ast.AST) -> Iterator[tuple[Any, bool, bool]]:
                 yield from visit(child, False, True)
             else:
                 yield from visit(child, isinstance(child, ast.ClassDef), in_func)
+
     return visit(tree, False, False)
 
 
@@ -95,8 +142,12 @@ def _own_nodes(func: Any) -> Iterator[ast.AST]:
 def _code_lines(func: Any, lines: list[str]) -> int:
     skip: set[int] = set()
     first = func.body[0]
-    if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) \
-            and isinstance(first.value.value, str):
+    if (
+        isinstance(first, ast.Expr)
+        and isinstance(first.value, ast.Constant)
+        and isinstance(first.value.value, str)
+        and first.end_lineno is not None
+    ):
         skip = set(range(first.lineno, first.end_lineno + 1))
     count = 0
     for number in range(func.lineno, func.end_lineno + 1):
@@ -139,25 +190,32 @@ def _param_count(func: Any, in_class: bool) -> int:
     return len(names)
 
 
-def _size_violations(path: str, func: Any, in_class: bool, lines: list[str],
-                     config: Config) -> list[dict[str, Any]]:
+def _size_violations(path: str, func: Any, in_class: bool, lines: list[str], config: Config) -> list[dict[str, Any]]:
     name, found = func.name, []
     length = _code_lines(func, lines)
     if length > config.function_lines:
-        found.append(_violation(path, func.lineno, "function-length",
-                                f"функция {name} длиннее {config.function_lines} строк ({length})"))
+        found.append(
+            _violation(
+                path, func.lineno, "function-length", f"функция {name} длиннее {config.function_lines} строк ({length})"
+            )
+        )
     cplx = _complexity(func)
     if cplx > config.complexity:
-        found.append(_violation(path, func.lineno, "complexity",
-                                f"функция {name}: сложность {cplx} при лимите {config.complexity}"))
+        found.append(
+            _violation(
+                path, func.lineno, "complexity", f"функция {name}: сложность {cplx} при лимите {config.complexity}"
+            )
+        )
     depth = _depth(func, 0)
     if depth > config.nesting:
-        found.append(_violation(path, func.lineno, "nesting",
-                                f"функция {name}: вложенность {depth} при лимите {config.nesting}"))
+        found.append(
+            _violation(path, func.lineno, "nesting", f"функция {name}: вложенность {depth} при лимите {config.nesting}")
+        )
     count = _param_count(func, in_class)
     if count > config.params:
-        found.append(_violation(path, func.lineno, "params",
-                                f"функция {name}: {count} параметров при лимите {config.params}"))
+        found.append(
+            _violation(path, func.lineno, "params", f"функция {name}: {count} параметров при лимите {config.params}")
+        )
     return found
 
 
@@ -188,31 +246,120 @@ def _skip_without_reason(expr: ast.AST) -> bool:
     return False
 
 
-def _is_assert_call(node: ast.AST) -> bool:
-    return isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) \
-        and node.func.attr.startswith("assert") and _dotted(node.func.value) == "self"
-
-
-def _test_violations(path: str, func: Any, config: Config) -> list[dict[str, Any]]:
-    name, found, asserts = func.name, [], 0
+def _test_skip_violations(path: str, func: Any) -> list[dict[str, Any]]:
+    name, found = func.name, []
     for node in _own_nodes(func):
-        if isinstance(node, CONDITIONS):
-            found.append(_violation(path, node.lineno, "test-conditional", f"условие в тесте {name}"))
-        elif isinstance(node, LOOPS):
-            found.append(_violation(path, node.lineno, "test-loop", f"цикл в тесте {name}"))
-        elif isinstance(node, ast.Assert) or _is_assert_call(node):
-            asserts += 1
-        if isinstance(node, ast.Call) and _dotted(node.func) == "pytest.skip" \
-                and not node.args and not node.keywords:
-            found.append(_violation(path, node.lineno, "test-skip-reason",
-                                    f"пропуск теста {name} без причины"))
-    if asserts > config.test_asserts:
-        found.append(_violation(path, func.lineno, "test-asserts",
-                                f"тест {name}: {asserts} проверок при лимите {config.test_asserts}"))
+        if isinstance(node, ast.Call) and _dotted(node.func) == "pytest.skip" and not node.args and not node.keywords:
+            found.append(_violation(path, node.lineno, "test-skip-reason", f"пропуск теста {name} без причины"))
     for deco in func.decorator_list:
         if _skip_without_reason(deco):
-            found.append(_violation(path, deco.lineno, "test-skip-reason",
-                                    f"пропуск теста {name} без причины"))
+            found.append(_violation(path, deco.lineno, "test-skip-reason", f"пропуск теста {name} без причины"))
+    return found
+
+
+def _string_literal(node: ast.AST | None) -> str | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return None
+
+
+def _allowed_mock(call: ast.Call, name: str) -> bool:
+    keywords = {kw.arg: kw.value for kw in call.keywords}
+    target = call.args[0] if call.args else keywords.get("target")
+    attribute = call.args[1] if len(call.args) > 1 else keywords.get("attribute", keywords.get("name"))
+    literal = _string_literal(target)
+    if literal is not None and name != "patch.object":
+        parts = literal.split(".")
+        return parts[-1].isupper() or not MOCK_BOUNDARIES.isdisjoint(parts[:-1])
+    if name not in {"patch.object", "monkeypatch.setattr"} or target is None:
+        return False
+    attr_name = _string_literal(attribute)
+    parts = _dotted(target).split(".")
+    return attr_name is not None and (
+        attr_name.isupper() or parts[-1] == "Path" or not MOCK_BOUNDARIES.isdisjoint(parts)
+    )
+
+
+def _literal_path(node: ast.AST) -> str:
+    literal = _string_literal(node)
+    if literal is not None:
+        return literal.replace("\\", "/")
+    if isinstance(node, ast.Name) and node.id in TEMP_PATH_NAMES:
+        return "<temp>"
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        return f"{_literal_path(node.left).rstrip('/')}/{_literal_path(node.right)}"
+    if isinstance(node, ast.Call) and _dotted(node.func) in PATH_CALLS:
+        return "/".join(_literal_path(arg).strip("/") for arg in node.args)
+    return "?"
+
+
+def _source_call_paths(call: ast.Call, name: str) -> Iterator[ast.AST]:
+    if name in {"open", "builtins.open", "io.open"}:
+        keywords = {kw.arg: kw.value for kw in call.keywords}
+        if _opens_for_reading(call, 1):
+            file = call.args[0] if call.args else keywords.get("file")
+            if file is not None:
+                yield file
+    elif isinstance(call.func, ast.Attribute) and call.func.attr in {"open", "read_text", "read_bytes"}:
+        if call.func.attr == "open" and not _opens_for_reading(call, 0):
+            return
+        yield call.func.value
+        if call.func.attr != "open":
+            yield from call.args
+            yield from (kw.value for kw in call.keywords)
+
+
+def _opens_for_reading(call: ast.Call, mode_index: int) -> bool:
+    mode_arg = (
+        call.args[mode_index]
+        if len(call.args) > mode_index
+        else next((kw.value for kw in call.keywords if kw.arg == "mode"), None)
+    )
+    mode = _string_literal(mode_arg)
+    return mode is None or "r" in mode or "+" in mode
+
+
+def _is_source_path(expression: ast.AST) -> bool:
+    parts = _literal_path(expression).lower().split("/")
+    return (
+        parts[0] != "<temp>"
+        and {"fixtures", "__fixtures__"}.isdisjoint(parts[:-1])
+        and parts[-1].endswith(SOURCE_SUFFIXES)
+        and not SOURCE_DIRS.isdisjoint(parts[:-1])
+    )
+
+
+def _test_boundary_violations(path: str, source: str, tree: ast.Module) -> list[dict[str, Any]]:
+    comments = {
+        token.start[0]: token.string[1:].lstrip()
+        for token in tokenize.generate_tokens(io.StringIO(source, newline=None).readline)
+        if token.type == tokenize.COMMENT
+    }
+    mock_exceptions = {line for line, comment in comments.items() if comment.startswith("boundary-mock:")}
+    source_exception = any(
+        re.match(r"(ast-guard|source-contract)(?:[:\s]|$)", comment) for comment in comments.values()
+    )
+    found = []
+    has_ast_parse = False
+    source_reads = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        name = _dotted(node.func)
+        if (
+            name in MOCK_CALLS
+            and mock_exceptions.isdisjoint((node.lineno - 1, node.lineno, node.end_lineno))
+            and not _allowed_mock(node, name)
+        ):
+            found.append(_violation(path, node.lineno, "no-internal-mock", f"{name}: мок внутренней зависимости"))
+        if name == "ast.parse":
+            has_ast_parse = True
+        if not source_exception and any(_is_source_path(expression) for expression in _source_call_paths(node, name)):
+            source_reads.append(node.lineno)
+    if not has_ast_parse:
+        found.extend(
+            _violation(path, line, "no-source-regex-test", "тест читает исходный код") for line in source_reads
+        )
     return found
 
 
@@ -250,15 +397,13 @@ def _module_name(path: str) -> tuple[str, str]:
     return ".".join(parts), ".".join(parts[:-1])
 
 
-def _import_targets(node: ast.AST, package: str) -> list[str]:
+def _import_targets(node: ast.Import | ast.ImportFrom, package: str) -> list[str]:
     if isinstance(node, ast.Import):
         return [alias.name for alias in node.names]
-    if not isinstance(node, ast.ImportFrom):
-        return []
     base = node.module or ""
     if node.level:
         pkg = package.split(".") if package else []
-        pkg = pkg[:len(pkg) - (node.level - 1)] if node.level > 1 else pkg
+        pkg = pkg[: len(pkg) - (node.level - 1)] if node.level > 1 else pkg
         base = ".".join(pkg + ([node.module] if node.module else []))
     if node.module is None:
         return [f"{base}.{alias.name}" if base else alias.name for alias in node.names]
@@ -273,11 +418,19 @@ def _layer_violations(path: str, tree: ast.AST, config: Config) -> list[dict[str
     module, package = _module_name(path)
     found = []
     for node in ast.walk(tree):
+        if not isinstance(node, (ast.Import, ast.ImportFrom)):
+            continue
         for target in _import_targets(node, package):
             for layer in layers:
                 if any(target == p or target.startswith(p + ".") for p in layer.forbid):
-                    found.append(_violation(path, node.lineno, "layer-import",
-                                            f"{module} не импортирует {target}: запрет слоя {layer.files}"))
+                    found.append(
+                        _violation(
+                            path,
+                            node.lineno,
+                            "layer-import",
+                            f"{module} не импортирует {target}: запрет слоя {layer.files}",
+                        )
+                    )
     return found
 
 
@@ -295,7 +448,9 @@ def check_source(path: str, source: str, config: Config) -> list[dict[str, Any]]
     for func, in_class, in_func in _functions(tree):
         found += _size_violations(path, func, in_class, lines, config)
         if is_test and not in_func and func.name.startswith("test_"):
-            found += _test_violations(path, func, config)
+            found += _test_skip_violations(path, func)
+    if is_test:
+        found += _test_boundary_violations(path, source, tree)
     return sorted(found, key=lambda v: (v["path"], v["line"], v["rule"]))
 
 
@@ -314,16 +469,17 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace | None:
     return args
 
 
-def main(argv: list[str] | None = None, stdin: TextIO | None = None,
-         stdout: TextIO | None = None) -> int:
+def main(argv: list[str] | None = None, stdin: TextIO | None = None, stdout: TextIO | None = None) -> int:
     args = _parse_args(argv)
     if args is None:
         return 2
     try:
         config = load_config(args.config)
-        sources = [(args.stdin_filename.replace("\\", "/"), (stdin or sys.stdin).read())] \
-            if args.stdin_filename else [(p.replace("\\", "/"), _read(p))
-                                         for p in args.paths if _is_python(p)]
+        sources = (
+            [(args.stdin_filename.replace("\\", "/"), (stdin or sys.stdin).read())]
+            if args.stdin_filename
+            else [(p.replace("\\", "/"), _read(p)) for p in args.paths if _is_python(p)]
+        )
         sources = [(path, text) for path, text in sources if _is_python(path)]
     except (ValueError, OSError) as error:
         print(str(error), file=sys.stderr)

@@ -1,7 +1,8 @@
 {
-  "match": {"remotes": ["my-user/ai"], "dirs": ["ai", "claude-config-repo"]},
+  "match": {"remotes": ["my-user/ai-harness", "/ai-harness"], "dirs": ["ai-harness"]},
   "exclude": [
     "harness/runtime/state/**",
+    "harness/ui/fixtures/**",
     "harness/staging/**",
     "harness/runtime/guard/rules.py"
   ],
@@ -13,18 +14,26 @@
       "format": "harness-json",
       "hints": "harness/presets/python/hints.json",
       "paths": ["**/*.py", "**/*.pyi"]
+    },
+    {
+      "format": "oxlint-json",
+      "layout": [{"dir": "plugins/harness-local/plugins/harness-pult", "preset": "base", "options": {"testFiles": ["**/*.{test,spec}.ts"]}, "ignores": [".claude-plugin/types/**"]}],
+      "hints": "harness/presets/ts/hints.json",
+      "paths": ["plugins/harness-local/plugins/harness-pult/**"]
     }
   ],
   "formatters": [
     {"stdin_command": ["{python}", "-m", "ruff", "format", "--line-length", "120", "--stdin-filename", "{file}", "-"], "paths": ["**/*.py", "**/*.pyi"]}
   ],
   "typecheck": [
-    {"command": ["pyright", "--outputjson", "harness"], "format": "pyright-json", "paths": ["harness/**/*.py"]}
+    {"command": ["pyright", "--outputjson", "harness"], "format": "pyright-json", "paths": ["harness/**/*.py"]},
+    {"command": ["tsc", "--noEmit", "-p", "tsconfig.json", "--pretty", "false"], "cwd": "plugins/harness-local/plugins/harness-pult", "format": "tsc", "paths": ["plugins/harness-local/plugins/harness-pult/**/*.ts"]}
   ],
   "protected_configs": [
     "harness/code_check.json",
     "harness/presets/python/hints.json",
     "harness/presets/ts/hints.json",
-    "harness/presets/ts/index.mjs"
+    "harness/presets/ts/index.mjs",
+    "plugins/harness-local/plugins/harness-pult/tsconfig.json"
   ]
 }

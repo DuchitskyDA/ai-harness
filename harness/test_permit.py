@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-import importlib.util
 import json
+import os
+import time
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
 
-_spec = importlib.util.spec_from_file_location("harness_permit", Path(__file__).resolve().parent / "permit.py")
-assert _spec is not None and _spec.loader is not None
-permit = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(permit)
+from harness import permit
 
 RULE = "Local UI stands: running stand role on a local stand."
 LF, CRLF, BOM = "\n", "\r\n", "﻿"
@@ -97,18 +96,17 @@ def test_held_lock_blocks_and_file_untouched(tmp_path, monkeypatch, capsys):
 
 def test_busy_lock_is_retried_until_free(tmp_path, monkeypatch):
     path = settings(tmp_path, ["$defaults"])
-    real_try = permit._try_lock
-    attempts = []
+    with ExitStack() as held:
+        held.enter_context(permit.locked(path))
+        waits = []
 
-    def busy_once(fileno):
-        attempts.append(fileno)
-        if len(attempts) == 1:
-            raise OSError("busy")
-        real_try(fileno)
+        def release(delay):
+            waits.append(delay)
+            held.close()
 
-    monkeypatch.setattr(permit, "_try_lock", busy_once)
-    assert permit.main(["add", RULE, "--settings", str(path)]) == 0
-    assert len(attempts) == 2 and RULE in load(path)["autoMode"]["allow"]
+        monkeypatch.setattr(time, "sleep", release)
+        assert permit.main(["add", RULE, "--settings", str(path)]) == 0
+    assert len(waits) == 1 and RULE in load(path)["autoMode"]["allow"]
 
 
 def test_leftover_lock_file_does_not_block(tmp_path):
@@ -123,14 +121,14 @@ def test_remove_during_add_waits_and_rule_stays_removed(tmp_path, monkeypatch):
     path = settings(tmp_path, ["$defaults", "R"])
     monkeypatch.setattr(permit, "LOCK_WAIT", 0.1)
     inner = []
-    real_change = permit.change
+    replace = os.replace
 
-    def change_with_race(allow, action, rule):
-        if not inner:
+    def replace_with_race(source, target):
+        if target == path and not inner:
             inner.append(permit.main(["remove", "R", "--settings", str(path)]))
-        return real_change(allow, action, rule)
+        replace(source, target)
 
-    monkeypatch.setattr(permit, "change", change_with_race)
+    monkeypatch.setattr(os, "replace", replace_with_race)
     assert permit.main(["add", "S", "--settings", str(path)]) == 0
     assert inner == [2]
     assert load(path)["autoMode"]["allow"] == ["$defaults", "R", "S"]

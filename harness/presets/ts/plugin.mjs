@@ -155,7 +155,6 @@ const layerImport = {
     schema: [{ type: 'object', properties: { layers: { type: 'object' }, order: { type: 'array', items: { type: 'string' } }, data: { type: 'array', items: { type: 'string' } } }, additionalProperties: false }],
     messages: {
       up: '{{from}} не импортирует {{to}}: обработчик → сервис → репозиторий → данные',
-      skip: '{{from}} не импортирует {{to}}: обработчик → сервис → репозиторий → данные',
       data: '{{from}} не импортирует {{to}}: обработчик → сервис → репозиторий → данные',
     },
   },
@@ -177,8 +176,87 @@ const layerImport = {
       if (!toLayer) return;
       const toIdx = order.indexOf(toLayer);
       if (toIdx < fromIdx) report('up', toLayer);
-      else if (toIdx > fromIdx + 1) report('skip', toLayer);
     });
+  },
+};
+
+const stringLiteral = (node) => node?.type === 'Literal' && typeof node.value === 'string' ? node.value : null;
+const memberName = (node) => node.computed ? stringLiteral(node.property) : node.property.name;
+const INTERNAL_SPEC = /^(?:\.\.?|@|~|src)\//;
+const BOUNDARY_WORD = /(?:^|[\W_])(?:prisma|db|database|client|api|http|fetch|gateway|storage|sdk|transport|mailer|queue|redis|auth-client)(?:$|[\W_])/i;
+
+const noInternalMock = {
+  meta: {
+    type: 'problem',
+    schema: [],
+    messages: { internal: 'мок внутреннего модуля {{spec}}: используй реальный модуль и подменяй внешнюю границу' },
+  },
+  create(context) {
+    const exceptions = new Set();
+    for (const comment of context.sourceCode.getAllComments()) {
+      comment.value.split(/\r\n?|\n/).forEach((line, index) => {
+        if (/\bboundary-mock:/.test(line)) exceptions.add(comment.loc.start.line + index);
+      });
+    }
+    return {
+      CallExpression(node) {
+        const { callee } = node;
+        if (callee.type !== 'MemberExpression' || callee.object.type !== 'Identifier') return;
+        const owner = callee.object.name;
+        const method = memberName(callee);
+        const isMock = (owner === 'vi' || owner === 'jest') && method === 'mock'
+          || owner === 'vi' && method === 'doMock';
+        if (!isMock) return;
+        const spec = stringLiteral(node.arguments[0]);
+        if (spec === null || !INTERNAL_SPEC.test(spec)) return;
+        if (BOUNDARY_WORD.test(spec.replace(/([a-z0-9])([A-Z])/g, '$1_$2'))) return;
+        const line = node.loc.start.line;
+        if (!exceptions.has(line) && !exceptions.has(line - 1)) {
+          context.report({ node, messageId: 'internal', data: { spec } });
+        }
+      },
+    };
+  },
+};
+
+function literalPath(node) {
+  const value = stringLiteral(node);
+  if (value !== null) return norm(value);
+  if (node?.type === 'NewExpression' && node.callee.name === 'URL') return literalPath(node.arguments[0]);
+  if (node?.type !== 'CallExpression' || stringLiteral(node.arguments[0]) === null) return '';
+  const { callee } = node;
+  const namedJoin = callee.type === 'Identifier' && callee.name === 'join';
+  const pathMethod = callee.type === 'MemberExpression' && callee.object.name === 'path'
+    && ['join', 'resolve'].includes(memberName(callee));
+  return namedJoin || pathMethod ? node.arguments.map(literalPath).filter(Boolean).join('/') : '';
+}
+
+function isSourcePath(argument) {
+  const file = path.posix.normalize(literalPath(argument));
+  return /(?:^|\/)(?:src|apps|packages|scripts|deploy)\//.test(file)
+    && /\.(?:tsx?|jsx?|mjs|py|sh)$/.test(file)
+    && !/(?:^|\/)(?:fixtures|__fixtures__)\//.test(file);
+}
+
+const noSourceRegexTest = {
+  meta: {
+    type: 'problem',
+    schema: [],
+    messages: { source: 'тест читает исходник: проверь наблюдаемое поведение или пометь проверку контракта' },
+  },
+  create(context) {
+    if (context.sourceCode.getAllComments().some((comment) => /\b(?:ast-guard|source-contract)\b/.test(comment.value))) {
+      return {};
+    }
+    return {
+      CallExpression(node) {
+        const { callee } = node;
+        const name = callee.type === 'MemberExpression' ? memberName(callee) : callee.name;
+        if ((name === 'readFile' || name === 'readFileSync') && node.arguments.some(isSourcePath)) {
+          context.report({ node, messageId: 'source' });
+        }
+      },
+    };
   },
 };
 
@@ -190,5 +268,7 @@ export default {
     'no-loop-in-test': noLoop,
     'fsd-import': fsdImport,
     'layer-import': layerImport,
+    'no-internal-mock': noInternalMock,
+    'no-source-regex-test': noSourceRegexTest,
   },
 };

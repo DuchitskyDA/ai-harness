@@ -1,6 +1,6 @@
 # Turn pass of the statusline layout (statusline-command.sh includes it via -L):
 # one stream over the transcript gives the turn count (n) and tok/s of the last
-# turn with output: per API response from api-request (or the user
+# turn with output (harness-7nmt): per API response from api-request (or the user
 # record before it) to its last assistant record, tool time excluded.
 def tsec: (.[0:19] + "Z" | fromdateiso8601) + ((.[19:23] | select(startswith(".")) | "0" + . | tonumber) // 0);
 def tsof: try (.timestamp | tsec) catch null;

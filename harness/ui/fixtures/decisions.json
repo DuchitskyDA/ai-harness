@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "project": "demo",
+  "decisions": [
+    { "id": "D-001", "date": "2026-10-14", "kind": "dispute", "rule": "R-006", "choice": "side2" },
+    { "id": "D-002", "date": "2026-10-14", "kind": "dispute", "rule": "R-005", "choice": "own", "text": "Синхронизация раз в сутки" },
+    { "id": "D-003", "date": "2026-10-15", "kind": "finding", "rule": "R-002", "choice": "bug", "test": "objects.spec.ts > код объекта", "bead": null },
+    { "id": "D-004", "date": "2026-10-15", "kind": "finding", "rule": "R-004", "choice": "expected", "text": "Список пуст до синхронизации", "test": "api.spec.ts > список объектов" }
+  ]
+}

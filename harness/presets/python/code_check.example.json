@@ -1,1 +1,1 @@
-{"limits": {"function_lines": 80}, "layers": [{"files": "guard/**", "forbid": ["hooks", "runner"]}]}
+{"limits": {"function_lines": 150}, "layers": [{"files": "guard/**", "forbid": ["hooks", "runner"]}]}

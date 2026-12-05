@@ -7,6 +7,8 @@ import io
 import os
 import subprocess
 import sys
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -14,7 +16,7 @@ import pytest
 import tomllib
 
 MODULE = Path(__file__).with_name("codex.py")
-ROLES = ("adversarial", "ops")
+ROLES = ("reviewer", "ops", "secops")
 TASK = "Сделай дело.\nВторая строка\n"
 MARKER = "НЕСЕКРЕТНЫЙ-МАРКЕР-42"
 
@@ -43,7 +45,7 @@ class FakeCodex:
     def __init__(self):
         self.procs, self.steps, self.killed, self.runs = [], [], [], []
         self.popen_error = None
-        self.taskkill = lambda: subprocess.CompletedProcess([], 0)
+        self.taskkill_rc = 0
 
     def popen(self, argv, **kwargs):
         if self.popen_error:
@@ -54,7 +56,7 @@ class FakeCodex:
 
     def run(self, cmd, **kwargs):
         self.runs.append((cmd, kwargs))
-        return self.taskkill()
+        return subprocess.CompletedProcess(cmd, self.taskkill_rc)
 
     def killpg(self, pid, sig):
         self.killed.append((pid, sig))
@@ -92,7 +94,7 @@ def full_profile(role: str) -> str:
 
 @pytest.fixture
 def env(monkeypatch, tmp_path):
-    spec = importlib.util.spec_from_file_location("harness_codex_entry", MODULE)
+    spec = importlib.util.spec_from_file_location("harness.codex_entry", MODULE)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, mod)
@@ -107,7 +109,6 @@ def env(monkeypatch, tmp_path):
     monkeypatch.setattr(mod.shutil, "which", lambda name: "/fake/bin/codex")
     monkeypatch.setattr(mod.subprocess, "Popen", fake.popen)
     monkeypatch.setattr(mod.subprocess, "run", fake.run)
-    monkeypatch.setattr(mod, "_is_windows", lambda: False)
     monkeypatch.setattr(mod.os, "getpgid", lambda pid: pid, raising=False)
     monkeypatch.setattr(mod.os, "killpg", fake.killpg, raising=False)
     work = tmp_path / "рабочий каталог"
@@ -117,6 +118,7 @@ def env(monkeypatch, tmp_path):
     [write_profile(home, role, full_profile(role)) for role in ROLES]
     return SimpleNamespace(
         mod=mod,
+        windows=False,
         fake=fake,
         home=home,
         work=work,
@@ -127,9 +129,9 @@ def env(monkeypatch, tmp_path):
     )
 
 
-def run(env, *extra: str, role: str = "adversarial", out: bool = True) -> int:
+def run(env, *extra: str, role: str = "reviewer", out: bool = True) -> int:
     args = ["--role", role, "--task", str(env.task), "--cwd", str(env.work), *extra]
-    return env.mod.main(args + (["--out-dir", str(env.out)] if out else []))
+    return env.mod.main(args + (["--out-dir", str(env.out)] if out else []), windows=env.windows)
 
 
 def printed_from(out: str) -> dict[str, str]:
@@ -155,8 +157,8 @@ def set_config(env, text: str | bytes | None, home: Path | None = None) -> Path:
     return path
 
 
-@pytest.mark.parametrize(("role", "fast"), [("adversarial", []), ("ops", ["-c", 'service_tier="fast"'])])
-def test_role_profile_and_task_to_child(env, capsys, role, fast):
+@pytest.mark.parametrize("role", ROLES)
+def test_role_profile_and_task_to_child(env, capsys, role):
     code = run(env, role=role)
     paths = printed(capsys)
     proc = env.fake.procs[0]
@@ -167,7 +169,8 @@ def test_role_profile_and_task_to_child(env, capsys, role, fast):
         "--json",
         "-m",
         f"gpt-{role}",
-        *fast,
+        "-c",
+        'service_tier="default"',
         "-c",
         'model_reasoning_effort="high"',
         "-s",
@@ -191,34 +194,42 @@ def test_role_profile_and_task_to_child(env, capsys, role, fast):
     ],
 )
 def test_stdin_and_optional_profile_fields(env, profile):
-    write_profile(env.home, "adversarial", profile)
+    write_profile(env.home, "reviewer", profile)
     env.mp.setattr(sys, "stdin", io.StringIO("  задача из stdin\n\n"))
-    code = env.mod.main(["--role", "adversarial", "--task", "-", "--cwd", str(env.work), "--out-dir", str(env.out)])
+    code = env.mod.main(["--role", "reviewer", "--task", "-", "--cwd", str(env.work), "--out-dir", str(env.out)])
     proc = env.fake.procs[0]
     assert code == 0
     assert proc.inputs[0][0] == "  задача из stdin\n\n"
-    assert proc.argv[2:6] == ["--json", "-m", "gpt-x", "-s"]
+    assert proc.argv[2:8] == ["--json", "-m", "gpt-x", "-c", 'service_tier="default"', "-s"]
+
+
+VALID_ARGS = ("--role", "reviewer", "--task", "{task}", "--cwd", "{work}")
 
 
 @pytest.mark.parametrize(
     "args",
     [
-        ["--task", "{task}", "--cwd", "{work}"],
-        ["--role", "adversarial", "--cwd", "{work}"],
-        ["--role", "adversarial", "--task", "{task}"],
-        ["--role", "auditor", "--task", "{task}", "--cwd", "{work}"],
-        ["--role", "researcher", "--task", "{task}", "--cwd", "{work}"],
-        ["--rol", "adversarial", "--task", "{task}", "--cwd", "{work}"],
-        ["--role", "adversarial", "--task", "{task}", "--cwd", "{work}", "--check", "x"],
-        ["--role", "adversarial", "--task", "{task}", "--cwd", "{work}", "--model", "m"],
-        ["--role", "adversarial", "--task", "{task}", "--cwd", "{work}", "--resume"],
-        ["--role", "adversarial", "--task", "{task}", "--cwd", "{work}", "--sandbox", "full"],
-        ["--role", "adversarial", "--task", "{task}", "--cwd", "{tmp}/нет такого"],
-        ["--role", "adversarial", "--task", "{task}", "--cwd", "{task}"],
-        ["--role", "adversarial", "--task", "{task}", "--cwd", "{work}", "--label", ".."],
-        ["--role", "adversarial", "--task", "{task}", "--cwd", "{work}", "--label", "a/b"],
-        ["--role", "adversarial", "--task", "{task}", "--cwd", "{work}", "--label", "{tmp}"],
-        ["--role", "adversarial", "--task", "{task}", "--cwd", "{work}", "--out-dir", "{task}"],
+        VALID_ARGS[2:],
+        VALID_ARGS[:2] + VALID_ARGS[4:],
+        VALID_ARGS[:4],
+        *(("--role", role, *VALID_ARGS[2:]) for role in ("adversarial", "implementer", "auditor")),
+        ("--rol", *VALID_ARGS[1:]),
+        (*VALID_ARGS[:5], "{tmp}/нет такого"),
+        (*VALID_ARGS[:5], "{task}"),
+        *(
+            VALID_ARGS + args
+            for args in (
+                ("--check", "x"),
+                ("--model", "m"),
+                ("--resume",),
+                ("--sandbox", "full"),
+                ("--effort", "bogus"),
+                ("--label", ".."),
+                ("--label", "a/b"),
+                ("--label", "{tmp}"),
+                ("--out-dir", "{task}"),
+            )
+        ),
     ],
 )
 def test_invalid_arguments_do_not_launch(env, capsys, args):
@@ -231,7 +242,7 @@ def test_invalid_arguments_do_not_launch(env, capsys, args):
 
 
 def test_help_reads_nothing(env, capsys):
-    (env.home / ".codex" / "agents" / "adversarial.toml").unlink()
+    (env.home / ".codex" / "agents" / "reviewer.toml").unlink()
     code = env.mod.main(["--help"])
     assert (code, env.fake.procs) == (0, [])
     assert "--sandbox" in capsys.readouterr().out
@@ -260,14 +271,14 @@ def test_task_validation(env, capsys, content):
 
 def test_whitespace_stdin_task_is_rejected(env):
     env.mp.setattr(sys, "stdin", io.StringIO(" \n "))
-    code = env.mod.main(["--role", "adversarial", "--task", "-", "--cwd", str(env.work)])
+    code = env.mod.main(["--role", "reviewer", "--task", "-", "--cwd", str(env.work)])
     assert (code, env.fake.procs) == (2, [])
 
 
 def test_task_with_bom_is_accepted(env):
     env.task.write_bytes(b"\xef\xbb\xbf" + TASK.encode())
     assert run(env) == 0
-    assert env.fake.procs[0].inputs[0][0] == f"Ты adversarial.\n\n{TASK}"
+    assert env.fake.procs[0].inputs[0][0] == f"Ты reviewer.\n\n{TASK}"
 
 
 @pytest.mark.parametrize(
@@ -284,9 +295,9 @@ def test_task_with_bom_is_accepted(env):
     ],
 )
 def test_profile_validation(env, capsys, profile):
-    path = env.home / ".codex" / "agents" / "adversarial.toml"
+    path = env.home / ".codex" / "agents" / "reviewer.toml"
     path.unlink()
-    _ = profile is not None and write_profile(env.home, "adversarial", profile)
+    _ = profile is not None and write_profile(env.home, "reviewer", profile)
     code = run(env)
     err = capsys.readouterr().err
     assert (code, env.fake.procs) == (2, [])
@@ -345,25 +356,37 @@ def test_no_false_success(env, capsys, step, phrase):
 def test_repeat_and_stale_answer(env, capsys):
     env.out.mkdir()
     old = env.out / "last-старый.md"
+    log = env.out / "live-старый.log"
     old.write_text("старое", encoding="utf-8")
+    log.write_text("старый лог", encoding="utf-8")
     env.fake.steps = [answer("первый".encode()), raising(OSError("x")), answer(None, rc=-9)]
     codes = (run(env, "--label", "b-1"), run(env, "--label", "b-1"))
     lasts = [line.split(": ", 1)[1] for line in capsys.readouterr().out.splitlines() if line.startswith("last: ")]
     assert codes == (0, 3)
     assert len(set(lasts)) == 2 and not Path(lasts[1]).exists()
     assert old.read_text(encoding="utf-8") == "старое"
+    assert log.read_text(encoding="utf-8") == "старый лог"
 
 
 def test_run_collision(env, capsys):
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 4, tzinfo=timezone.utc)
+
+    ids = iter([SimpleNamespace(hex=name) for name in ("r1", "r2", "r3")])
+    env.mp.setattr(uuid, "uuid4", lambda: next(ids))
+    # boundary-mock: the wall clock makes existing filenames predictable.
+    env.mp.setattr(env.mod, "datetime", FixedClock)
+    stamp = "20261204T000000000000Z"
     env.out.mkdir()
-    (env.out / "live-r1.log").write_text("чужой лог", encoding="utf-8")
-    (env.out / "last-r2.md").write_text("чужой ответ", encoding="utf-8")
-    ids = iter(["r1", "r2", "r3"])
-    env.mp.setattr(env.mod, "_new_run_id", lambda: next(ids))
+    live, last = env.out / f"live-{stamp}-r1.log", env.out / f"last-{stamp}-r2.md"
+    live.write_text("чужой лог", encoding="utf-8")
+    last.write_text("чужой ответ", encoding="utf-8")
     assert run(env) == 0
-    assert printed(capsys)["last"] == str(env.out / "last-r3.md")
-    assert (env.out / "live-r1.log").read_text(encoding="utf-8") == "чужой лог"
-    assert (env.out / "last-r2.md").read_text(encoding="utf-8") == "чужой ответ"
+    assert printed(capsys)["last"] == str(env.out / f"last-{stamp}-r3.md")
+    assert live.read_text(encoding="utf-8") == "чужой лог"
+    assert last.read_text(encoding="utf-8") == "чужой ответ"
 
 
 def test_switch_entity_and_directory(env, capsys):
@@ -392,14 +415,14 @@ def set_localappdata(env, value: str | None) -> None:
 @pytest.mark.parametrize(
     "windows, local, expected",
     [
-        (True, "{tmp}/custom", "{tmp}/custom/harness/findings/adversarial"),
-        (True, None, "{home}/AppData/Local/harness/findings/adversarial"),
-        (True, "", "{home}/AppData/Local/harness/findings/adversarial"),
-        (False, "{tmp}/custom", "{home}/.local/state/harness/findings/adversarial"),
+        (True, "{tmp}/custom", "{tmp}/custom/harness/findings/reviewer"),
+        (True, None, "{home}/AppData/Local/harness/findings/reviewer"),
+        (True, "", "{home}/AppData/Local/harness/findings/reviewer"),
+        (False, "{tmp}/custom", "{home}/.local/state/harness/findings/reviewer"),
     ],
 )
 def test_artifact_roots(env, capsys, windows, local, expected):
-    env.mp.setattr(env.mod, "_is_windows", lambda: windows)
+    env.windows = windows
     set_localappdata(env, local)
     assert run(env, out=False) == 0
     last = Path(printed(capsys)["last"])
@@ -409,9 +432,7 @@ def test_artifact_roots(env, capsys, windows, local, expected):
 def test_relative_out_dir_uses_caller_cwd(env, capsys):
     env.mp.chdir(env.tmp)
     assert (
-        env.mod.main(
-            ["--role", "adversarial", "--task", env.task.name, "--cwd", str(env.work), "--out-dir", "отн выход"]
-        )
+        env.mod.main(["--role", "reviewer", "--task", env.task.name, "--cwd", str(env.work), "--out-dir", "отн выход"])
         == 0
     )
     assert Path(printed(capsys)["last"]).parent == env.tmp / "отн выход"
@@ -429,7 +450,7 @@ def test_relative_out_dir_uses_caller_cwd(env, capsys):
     ],
 )
 def test_platform_argv(env, sandbox, windows, unelevated):
-    env.mp.setattr(env.mod, "_is_windows", lambda: windows)
+    env.windows = windows
     assert run(env, "--sandbox", sandbox) == 0
     argv = env.fake.procs[0].argv
     assert argv[argv.index("-s") + 1] == sandbox
@@ -539,29 +560,25 @@ def test_config_values_are_not_forwarded(env, capsys):
     captured = capsys.readouterr()
     log = Path(printed_from(captured.out)["live"]).read_text(encoding="utf-8")
     assert MARKER not in " ".join(proc.argv) + log + captured.out + captured.err
-    assert proc.inputs[0][0] == f"Ты adversarial.\n\n{TASK}" and "gpt-adversarial" in proc.argv
+    assert proc.inputs[0][0] == f"Ты reviewer.\n\n{TASK}" and "gpt-reviewer" in proc.argv
 
 
-def test_live_log_and_launch_options(env, capsys):
+@pytest.mark.parametrize("windows", [False, True])
+def test_live_log_and_launch_options(env, capsys, windows):
+    env.windows = windows
     assert run(env) == 0
-    proc = env.fake.procs[0]
-    log = Path(printed(capsys)["live"]).read_text(encoding="utf-8")
-    assert log == "stdout-event\nstderr-event\n"
-    assert {k: proc.kwargs.get(k) for k in ("stdin", "stderr", "shell", "text", "encoding", "start_new_session")} == {
+    kwargs = env.fake.procs[0].kwargs
+    group = {"creationflags": 0x200} if windows else {"start_new_session": True}
+    assert kwargs == {
         "stdin": subprocess.PIPE,
+        "stdout": kwargs["stdout"],
         "stderr": subprocess.STDOUT,
         "shell": False,
         "text": True,
         "encoding": "utf-8",
-        "start_new_session": True,
+        **group,
     }
-
-
-def test_windows_launch_uses_own_process_group(env):
-    env.mp.setattr(env.mod, "_is_windows", lambda: True)
-    assert run(env) == 0
-    kwargs = env.fake.procs[0].kwargs
-    assert kwargs["creationflags"] & 0x200 and "start_new_session" not in kwargs
+    assert Path(printed(capsys)["live"]).read_text(encoding="utf-8") == "stdout-event\nstderr-event\n"
 
 
 @pytest.mark.parametrize(
@@ -582,16 +599,12 @@ def test_timeout_and_cancel_stop_only_child(env, capsys, exc, code, phrase):
 
 
 def test_windows_stop_uses_taskkill_for_own_pid(env):
-    env.mp.setattr(env.mod, "_is_windows", lambda: True)
+    env.windows = True
     env.fake.steps = [raising(subprocess.TimeoutExpired("codex", 1))]
     assert run(env) == 124
     cmd, kwargs = env.fake.runs[0]
     assert cmd == ["taskkill", "/T", "/F", "/PID", str(env.fake.procs[0].pid)]
     assert kwargs.get("shell") is False and 0 < kwargs["timeout"] <= 5
-
-
-def failed_taskkill():
-    return subprocess.CompletedProcess([], 1)
 
 
 KILLED = answer(None, rc=-9)
@@ -612,9 +625,9 @@ STUCK = raising(subprocess.TimeoutExpired("codex", 5))
 )
 def test_cleanup_races_and_failure(env, capsys, case):
     windows, finished, pgid, after, signals, warned = case
-    env.mp.setattr(env.mod, "_is_windows", lambda: windows)
+    env.windows = windows
     env.mp.setattr(env.mod.os, "getpgid", lambda pid: _pgid(pid, pgid), raising=False)
-    env.fake.taskkill = failed_taskkill
+    env.fake.taskkill_rc = 1
     env.fake.steps = [raising(subprocess.TimeoutExpired("codex", 1), finished), after]
     code = run(env)
     pid = str(env.fake.procs[0].pid)
@@ -629,11 +642,8 @@ def _pgid(pid, override):
     return pid if override is None else override
 
 
-def test_restart_is_new_run(env, capsys):
-    env.out.mkdir()
-    old_log = env.out / "live-старый.log"
-    old_log.write_text("старый лог без ответа", encoding="utf-8")
-    assert run(env) == 0
-    paths = printed(capsys)
-    assert paths["live"] != str(old_log) and len(env.fake.procs) == 1
-    assert old_log.read_text(encoding="utf-8") == "старый лог без ответа"
+def test_effort_flag_overrides_profile(env):
+    assert run(env, "--effort", "medium") == 0
+    argv = env.fake.procs[0].argv
+    assert 'model_reasoning_effort="medium"' in argv
+    assert 'model_reasoning_effort="high"' not in argv

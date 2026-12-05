@@ -1,4 +1,5 @@
 """Контракт CI оснастки: .github/workflows/harness-tests.yml (только YAML, без запуска)."""
+
 from pathlib import Path
 
 import pytest
@@ -8,8 +9,10 @@ ROOT = Path(__file__).resolve().parents[3]
 WORKFLOW = ROOT / ".github" / "workflows" / "harness-tests.yml"
 
 PY = "python -X utf8 -B -m pytest harness claude .github/workflows/tests -q --ignore=harness/runtime --ignore=harness/staging"
-PRESET = "node --test \"harness/presets/ts/test/*.test.mjs\""
-SUITES = ["Run harness test suite", "Run preset test suite"]
+PRESET = 'node --test "harness/presets/ts/test/*.test.mjs"'
+UI = "npm test --prefix harness/ui"
+PLUGIN = "npm test --prefix plugins/harness-local/plugins/harness-pult"
+SUITES = ["Run harness test suite", "Run preset test suite", "Run UI test suite", "Run answer blocks test suite"]
 
 
 @pytest.fixture(scope="module")
@@ -39,8 +42,8 @@ def test_workflow_is_mapping(workflow):
     assert isinstance(workflow, dict)
 
 
-def test_push_main_only(workflow):
-    assert workflow["on"] == {"push": {"branches": ["main"]}}
+def test_push_and_pull_request_to_main(workflow):
+    assert workflow["on"] == {"push": {"branches": ["main"]}, "pull_request": {"branches": ["main"]}}
 
 
 def test_linux_runner_without_dispatch_matrix(workflow):
@@ -62,9 +65,14 @@ def test_no_global_lsp_install(workflow):
     assert not [r for r in runs(workflow) if "npm install -g" in r]
 
 
-@pytest.mark.parametrize("name,command", [
-    ("Run preset test suite", PRESET),
-])
+@pytest.mark.parametrize(
+    "name,command",
+    [
+        ("Run preset test suite", PRESET),
+        ("Run UI test suite", UI),
+        ("Run answer blocks test suite", PLUGIN),
+    ],
+)
 def test_package_suite(steps, name, command):
     assert steps[name]["run"].strip() == command
     assert "continue-on-error" not in steps[name]
@@ -72,7 +80,7 @@ def test_package_suite(steps, name, command):
 
 def test_dependency_preparation_precedes_suites(workflow):
     order = names(workflow)
-    prep = ["Install preset dependencies", "Install pytest"]
+    prep = ["Install preset dependencies", "Install UI dependencies", "Install pytest"]
     assert max(order.index(p) for p in prep) < min(order.index(s) for s in SUITES)
 
 

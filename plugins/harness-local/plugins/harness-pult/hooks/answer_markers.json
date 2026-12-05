@@ -1,0 +1,8 @@
+{
+  "about": "Маркеры подсветки ответов harness-pult.",
+  "markers": [
+    {"key": "wait", "start": "**Ждёт тебя:**", "block": "list"},
+    {"key": "risk", "start": "**Риск:**", "block": "list"},
+    {"key": "decided", "start": "**Решил за тебя:**", "block": "line"}
+  ]
+}

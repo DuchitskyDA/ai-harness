@@ -1,0 +1,45 @@
+{
+  "version": 1,
+  "project": "demo",
+  "rules": [
+    {
+      "id": "R-001", "refs": ["B-1"], "feature": "Объекты", "role": "initiator",
+      "action": "Открывает справочник объектов", "result": "Видит объекты как точки потребления",
+      "stage": 1, "status": "sourced",
+      "sources": [{ "kind": "md", "path": "docs/spec.md", "at": 3, "quote": "точка потребления, по которой формируются заявки" }]
+    },
+    {
+      "id": "R-002", "refs": [], "feature": "Объекты", "role": "initiator",
+      "action": "Меняет код объекта", "result": "Код меняется",
+      "stage": 1, "status": "sourced",
+      "sources": [{ "kind": "md", "path": "docs/spec.md", "at": 4, "quote": "Код объекта можно менять в любой момент" }]
+    },
+    {
+      "id": "R-003", "refs": ["FR-1.2"], "feature": "Объекты", "role": "initiator",
+      "action": "Создаёт объект", "result": "Объект создан",
+      "stage": 1, "status": "sourced",
+      "sources": [{ "kind": "bpmn", "path": "bpmn/process.bpmn", "at": "Task_create", "quote": "Создать \"объект\"" }]
+    },
+    {
+      "id": "R-004", "refs": [], "feature": "Объекты", "role": "approver",
+      "action": "Согласует склад", "result": "У склада своя цепочка согласования",
+      "stage": 1, "status": "sourced",
+      "sources": [{ "kind": "transcript", "path": "meetings/2026-09-11-transcript.txt", "at": 2, "quote": "Склад тоже объект, у него своя цепочка согласования." }]
+    },
+    {
+      "id": "R-005", "refs": [], "feature": "Объекты", "role": "system",
+      "action": "Синхронизирует объекты", "result": "Решение владельца",
+      "stage": 2, "status": "owner", "sources": [],
+      "decision": { "id": "D-002", "date": "2026-10-14", "choice": "own" }
+    },
+    {
+      "id": "R-006", "refs": [], "feature": "Объекты", "role": "initiator",
+      "action": "Заводит склад", "result": "Склад не меняет код", "result2": "Склад заводится как объект с типом «склад»",
+      "stage": 1, "status": "disputed",
+      "sources": [
+        { "kind": "md", "path": "docs/spec.md", "at": 4, "quote": "Код объекта уникален в справочнике и не меняется после синхронизации с ERP.", "side": 1 },
+        { "kind": "notes", "path": "notes/2026-09-11-note.md", "at": 2, "quote": "Склады заводятся как объекты с типом «склад».", "side": 2 }
+      ]
+    }
+  ]
+}

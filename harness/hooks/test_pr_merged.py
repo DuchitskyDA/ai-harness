@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import subprocess
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -42,15 +43,36 @@ def host(url):
     }[url]
 
 
-def test_post_pr_remembers_link_once():
+@pytest.mark.parametrize(
+    ("sid", "tool_response", "prompt_fields"),
+    [
+        (SID, {"stdout": f"{MERGED}\n"}, {}),
+        ("01900000-0000-7000-8000-000000000001", f"{MERGED}\n", {"turn_id": "turn-1"}),
+    ],
+    ids=["claude", "codex"],
+)
+def test_post_pr_remembers_link_once(sid, tool_response, prompt_fields, monkeypatch):
+    monkeypatch.setenv("HARNESS_SESSION", "other-session")
     event = {
-        "session_id": SID,
+        "hook_event_name": "PostToolUse",
+        "tool_name": "Bash",
+        "session_id": sid,
         "tool_input": {"command": "gh pr create --title x"},
-        "tool_response": {"stdout": f"{MERGED}\n"},
+        "tool_response": tool_response,
     }
+    out = post_pr.handle(event)
+    assert f"check {MERGED}" in out["hookSpecificOutput"]["additionalContext"]
     post_pr.handle(event)
-    post_pr.handle(event)
-    assert hook.load(SID) == [MERGED]
+    assert hook.load(sid) == [MERGED]
+    assert hook.load("other-session") == []
+    prompt = {"hook_event_name": "UserPromptSubmit", "session_id": sid, "prompt": "Продолжай", **prompt_fields}
+    assert f"{MERGED} слит" in hook.handle(prompt, state=host)["hookSpecificOutput"]["additionalContext"]
+
+
+def test_numeric_session_id_does_not_match_saved_pr():
+    hook.save("123", [MERGED])
+    assert hook.handle({"session_id": 123}, state=host) is None
+    assert hook.load("123") == [MERGED]
 
 
 def test_merged_and_closed_reported_open_and_broken_kept():
@@ -96,7 +118,7 @@ def test_wave_and_main_merges_give_both_steps():
     text = hook.handle({"session_id": SID}, state=host)["hookSpecificOutput"]["additionalContext"]
 
     assert "после слияния в основную" in text and "install.py --apply" in text
-    assert text.index("после слияния волны: в копии ветки pay-epic") < text.index("после слияния в основную")
+    assert text.index("после слияния тикета: в копии ветки pay-epic") < text.index("после слияния в основную")
 
 
 @pytest.mark.parametrize("base", ["main", "master", "develop", ""])
@@ -117,7 +139,7 @@ def test_closed_only_gives_no_steps():
     assert f"{CLOSED} закрыт" in text and "git pull" not in text
 
 
-GITLAB = "https://git.example.ru/team/app/-/merge_requests/7"
+GITLAB = "https://git.example.invalid/team/app/-/merge_requests/7"
 
 
 GH_FIELDS = "state,mergeCommit,baseRefName"
@@ -149,18 +171,21 @@ GL_ENDPOINT = "projects/team%2Fapp/merge_requests/7"
     ],
 )
 def test_host_state_reads_base_branch(monkeypatch, url, asks, reply, expected):
-    calls = []
-    monkeypatch.setattr(hook, "_run", lambda cmd: (calls.append(cmd), reply)[1])
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=reply))
+    monkeypatch.setattr(subprocess, "run", run)
 
     assert hook.host_state(url) == expected
-    assert asks in calls[0]
+    assert asks in run.call_args.args[0]
 
 
 def test_gitlab_wave_merge_reaches_wave_steps(monkeypatch):
     reply = '{"state": "merged", "squash_commit_sha": "s1", "target_branch": "pay-epic"}'
-    monkeypatch.setattr(hook, "_run", lambda cmd: reply)
+    run = Mock(return_value=subprocess.CompletedProcess([], 0, stdout=reply))
+    monkeypatch.setattr(subprocess, "run", run)
     hook.save(SID, [GITLAB])
 
     text = hook.handle({"session_id": SID})["hookSpecificOutput"]["additionalContext"]
 
     assert "ветку эпика pay-epic" in text and "install.py --apply" not in text
+    run.assert_called_once()
+    assert run.call_args.args[0] == ["glab", "api", "--hostname", "git.example.invalid", GL_ENDPOINT]

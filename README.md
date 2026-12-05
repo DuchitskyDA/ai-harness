@@ -1,101 +1,81 @@
-# Оснастка для работы с Claude Code и Codex
+# AI Harness
 
-An open scaffold for running software work through AI agents: Claude Code plus Codex CLI,
-with a written policy, agent roles, hooks, an installer and a cross-model review loop.
-It is a starting point, not a finished product: expect to adapt it to yourself and to each project.
+A cross-runtime agentic engineering harness for Claude Code, Codex CLI, Antigravity/Gemini, and OpenCode. It includes a delegation workflow for T3 Code, where the orchestrator selects the runtime, model, and effort for each role.
 
-Это открытый каркас, а не готовый продукт. Он описывает и частично автоматизирует один
-способ работы с агентами, но не настроен под ваши проекты и привычки. Свод правил, политика
-разрешений, роли и модели, проверки и пресеты рассчитаны на то, что вы их перепишете — под себя
-и под каждый проект отдельно. Тексты правил и скиллов написаны по-русски.
+The bundled rules and skills are written in Russian. They are a starting point for your own team's engineering process.
 
-## Процесс
+## What it provides
 
-1. **Спецификация.** До первой правки — спека файлом: было → будет для пользователя, файлы,
-   побочные эффекты, критерий и команда проверки. Работа больше одного исполнителя — эпик:
-   грилл решений с владельцем (`grill-with-docs`), нарезка на тикеты по волнам (`to-tickets`),
-   цепочка — скилл `flow`.
-2. **Реализация агентом.** Тикет выполняет субагент Claude (`worker` или `mechanical`) в своей
-   worktree: лёгкий тест red → green, затем правка; проверяет только затронутое.
-3. **Ревью другой моделью.** Дифф тикета ревьюит Codex в роли `adversarial`, до трёх раундов;
-   исполнитель правит находки или отклоняет их с доказательством.
-4. **Независимая приёмка.** Итог эпика принимает отдельный прогон Codex `adversarial` по
-   критериям приёмки; изменения идут через PR, сливает человек.
+- **Shared instructions and roles.** The source of truth is [harness/core](harness/core). [build_core.py](harness/build_core.py) combines common, runtime, and model instructions and generates role profiles from the same sources.
+- **Workflow and review.** The bundled skills and policy use a decision tree to route work into `simple`, `ordinary`, or `complex` lanes. They define how an orchestrator hands off implementation, requests independent review from another model vendor, and checks acceptance.
+- **Sociable Boundary TDD and local quality gates.** [Presets](harness/presets/README.md) check staged changes and configure Python and TypeScript linting, formatting, and type checks.
+- **UI audit and visual verification.** The [UI CLI](harness/ui/cli.mjs) uses Playwright for DOM audits and screenshots. It can compare mockups with live screens and produce local HTML reports. Create a project configuration before running it against your application.
+- **Session hooks and decision support.** The hooks provide session context and track parts of the review workflow. [metrics.py](harness/metrics.py) reports workflow outcomes and supported subscription quota data. [decision_gate.py](harness/decision_gate.py) offers optional Google AI Studio checks for triage, classification, PR descriptions, and screenshot review.
+- **Repeatable installation.** The installer compares the desired state before writing and backs up replaced files with a manifest. Runtime authentication and project-specific setup are configured separately.
 
-Продуктовые решения принимает владелец — человек, который ведёт работу. Агент формулирует
-продуктовую дельту (было → будет → последствия) и ждёт ответа; технические решения принимает сам
-и перечисляет в отчёте. Подробно — `harness/POLICY.md`.
+## Quick start
 
-## Состав
+Clone this repository and start in the checkout root.
 
-| Часть | Где | Что делает |
-|---|---|---|
-| Свод и политика | `harness/DIGEST.md`, `harness/DIGEST.codex.md`, `harness/POLICY.md` | короткий свод для `~/.claude/CLAUDE.md` и `~/.codex/AGENTS.md`; полная политика процесса, разрешений, ролей и PR |
-| Роли Claude | `claude/agents/` | `worker`, `mechanical`, `auditor`, `researcher`: модель, effort и системный промпт |
-| Роли Codex | `harness/profiles/codex/` | `adversarial` (ревью и приёмка), `ops` (серверы) |
-| Обёртка Codex | `harness/codex.py` | запуск роли Codex по профилю с таймаутом, sandbox и файлом ответа |
-| Скиллы | `claude/skills/` | `flow`, `grill-with-docs`, `to-tickets`, `ub-mode`, `writing-for-agents`, `retro` |
-| Политика прав | `claude/settings.example.json`, `harness/permit.py` | шаблон settings: auto mode Claude Code, правила владельца в `autoMode.soft_deny`; `permit.py` добавляет строку в `autoMode.allow` после явного «да» |
-| Хуки | `harness/hooks/` | SessionStart, Notification, Stop, UserPromptSubmit, PostToolUse, SessionEnd: карточка сессии, окно уведомления, подсказки после `git push` и PR, уборка контейнеров сессии; вызовы не блокируют |
-| Установщик | `install.sh`, `install.ps1`, `harness/install.py`, `harness/validate_install.py` | план без записи, установка с бэкапом и манифестом, read-only сверка |
-| Проверки проектов | `harness/presets/` | локальный pre-commit: lint тронутых файлов, форматтеры, typecheck; Python и TS-пресеты |
-| PR и CI | `harness/pr_assets.py`, `harness/ci_watch.py` | снимки в теле PR и проверка тела; ожидание GitHub Actions после пуша |
-| Строка статуса | `claude/statusline-command.sh` | модель, контекст, лимиты, состояние сессии |
-
-Тесты лежат рядом с кодом (`test_*.py`), CI — `.github/workflows/harness-tests.yml`.
-
-## Что настроить под себя
-
-- **Свод и политика** — `harness/DIGEST*.md` и `harness/POLICY.md`: язык ответов, форма отчёта,
-  правила туннеля и установки, процесс. `claude/CLAUDE.md` — побайтная копия `harness/DIGEST.md`
-  (это проверяет тест): правьте DIGEST и копируйте.
-- **Разрешения** — `autoMode` в `claude/settings.example.json`. Классификатор auto mode
-  вероятностный: правило может не сработать, детерминированного запрета нет.
-- **Роли и модели** — frontmatter в `claude/agents/*.md`, `harness/profiles/codex/*.toml` и таблица
-  «Роли и модели» в POLICY. В них названы конкретные модели; недоступную замените.
-- **Проектные исключения** — `my-app` в своде, POLICY и settings — пример проекта с защищёнными
-  ветками и CI. Замените своим проектом или уберите.
-- **Пресеты проверок** — `harness/presets/projects/`: поставляются только `default.json` и
-  `harness.json` (сама оснастка); config своего проекта добавляется рядом, формат — `harness/presets/README.md`.
-- **Снимки PR** — `REPO` в `harness/pr_assets.py` (`my-user/pr-assets`) замените своим приватным репозиторием.
-
-## Установка
-
-```bash
-git clone <url вашей копии> ~/claude-config-repo
-cd ~/claude-config-repo
-python3 harness/install.py      # план: что будет сделано, без записи
-./install.sh                    # установка: python3 -X utf8 -B harness/install.py --apply
-python3 -X utf8 -B ~/.harness/validate_install.py
+```sh
+git clone https://github.com/DuchitskyDA/ai-harness
+cd ai-harness
 ```
 
-На Windows — `python` вместо `python3` и `install.ps1` вместо `install.sh`.
+**macOS**
 
-Установщик кладёт свод, роли, скиллы и settings в `~/.claude`, `~/.codex` и `~/.agents/skills`,
-делает `~/.harness` ссылкой на `harness/` клона и сливает `~/.claude/settings.json` с шаблоном.
-Всё изменённое сохраняется в `~/.codex/backups/harness-install-<UTC>-<id>/` с `manifest.json`;
-повторный запуск без изменений ничего не пишет. В рабочие репозитории ничего не пишется.
-Подробности и восстановление по бэкапу — `harness/README.md`.
+```sh
+python3 -X utf8 -B harness/install.py
+./install.sh
+```
 
-Установка меняет ваши глобальные настройки Claude Code и Codex. Сначала прочитайте план и шаблон
-`claude/settings.example.json`.
+**Windows (PowerShell)**
 
-## Требования
+```powershell
+python -X utf8 -B harness/install.py
+.\install.ps1
+```
 
-- Windows или macOS.
-- git; Python 3.11+; pytest и PyYAML для тестов.
-- Claude Code CLI: установщик читает встроенные правила `claude auto-mode defaults`.
-- Codex CLI для ролей `adversarial` и `ops`.
-- Node.js и npm для TS-пресета pre-commit (`harness/presets/ts`).
-- bash и jq для строки статуса (на Windows — bash из Git for Windows).
-- gh для PR и CI на GitHub; glab — если проекты на GitLab.
+The Python command previews the plan. The shell scripts apply it. The installer writes rules, hooks, and skills into user configuration directories and points `~/.harness` at this checkout. See [SETUP.md](SETUP.md) for what gets written, runtime setup, and backup recovery.
 
-## Ограничения
+## Architecture
 
-- Целевые ОС — Windows и macOS (правило репозитория, `CLAUDE.md`); на Linux в CI идут только тесты.
-- Рассчитано на связку Claude Code и Codex CLI; другие агенты не поддерживаются.
-- Часть правил описывает запуск ролей в оркестраторе T3 (`delegate_task`); вне T3 роли запускаются
-  штатным `Agent` и `harness/codex.py`.
-- Защита — правила auto mode Claude Code, а не песочница: они снижают риск, но не гарантируют запрет.
-- Каркас не утверждает, что такой процесс даёт лучший результат, чем другой: это описание одного
-  рабочего способа, которое нужно проверить и подстроить на своих задачах.
+| Location | Responsibility |
+|---|---|
+| [harness/core](harness/core) | Shared instructions, runtime and model fragments, and role definitions |
+| [harness/POLICY.md](harness/POLICY.md), [claude/skills](claude/skills) | Engineering workflow, review gates, and complexity lanes |
+| [harness/hooks](harness/hooks), [harness/hook_spec.py](harness/hook_spec.py) | Runtime hook handlers and configuration |
+| [harness/presets](harness/presets), [harness/ui](harness/ui) | Staged-change checks and local UI verification |
+| [harness-pult](plugins/harness-local/plugins/harness-pult) | Optional Claude Code terminal UI integration |
+
+Claude Code, Codex, and Antigravity receive generated instructions and role profiles. OpenCode receives a generated global `AGENTS.md`. T3 Code is the orchestration layer described in the policy and runtime fragments.
+
+## Extensibility / Adding a provider (e.g. xAI Grok)
+
+1. Add model-specific instructions in `harness/core/model/<provider>.md`, following an existing fragment. Capture conventions and constraints that agents need when using that model family.
+2. To use the provider through OpenCode, add the fragment's basename to `opencode.tails` in [harness/core/ext.json](harness/core/ext.json). This registry currently selects OpenCode model fragments. OpenCode's runtime instructions come from [harness/core/runtime/opencode.md](harness/core/runtime/opencode.md).
+3. Configure the provider, credentials, and model ID in the runtime and T3 Code if you use it, then rerun the installer. To support a different runtime directly, add its fragment under `harness/core/runtime/` and wire it into the installer.
+
+The extension registry configures prompt assembly. This repository ships no Grok connector or xAI API integration.
+
+## Running tests
+
+Run from the checkout root with Python 3.14, Node.js 24, Git, and `jq` available. On Windows, the statusline suite also needs Git for Windows' shell. On Linux, add `--with-deps` to the Chromium install command if browser system dependencies are missing.
+
+```sh
+python -m pip install pytest PyYAML
+npm ci --prefix harness/presets/ts
+npm ci --prefix harness/ui
+npx --prefix harness/ui playwright-core install chromium
+
+python -X utf8 -B -m pytest harness claude .github/workflows/tests -q --ignore=harness/runtime --ignore=harness/staging
+node --test "harness/presets/ts/test/*.test.mjs"
+npm test --prefix harness/ui
+npm test --prefix plugins/harness-local/plugins/harness-pult
+```
+
+## Requirements and limitations
+
+- For installation, have Python, Git, and Node.js/npm on `PATH`. If Claude Code is on `PATH`, the installer also calls `claude auto-mode defaults` and merges `~/.claude/settings.json`; otherwise it skips Claude settings and installs the other runtimes. Install and authenticate the agent runtimes you intend to use separately.
+- For UI verification, provision Playwright Chromium and configure your own application's front-end and stands. The public checkout contains only synthetic project fixtures for tests.
+- Optional decision gates need a Google AI Studio key. GitHub and GitLab operations need their respective authenticated CLIs. To use GitHub screenshot uploads, configure your own assets repository in `harness/pr_assets.py`.
