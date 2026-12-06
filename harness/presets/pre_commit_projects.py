@@ -55,6 +55,17 @@ class GateSpec:
 
 
 @dataclasses.dataclass(frozen=True)
+class TargetEnvSpec:
+    image: str
+    dockerfile: str
+    workdir: str
+    setup: tuple[str, ...]
+    test_command: tuple[str, ...]
+    env: Mapping[str, str]
+    shell: str
+
+
+@dataclasses.dataclass(frozen=True)
 class ProjectPreset:
     name: str
     limits: Mapping[str, int]
@@ -64,6 +75,7 @@ class ProjectPreset:
     lints: tuple[LintSpec, ...]
     formatters: tuple[GateSpec, ...] = ()
     typecheck: tuple[GateSpec, ...] = ()
+    target_env: TargetEnvSpec | None = None
 
 
 def _glob(pattern: str) -> re.Pattern[str]:
@@ -112,6 +124,51 @@ def _strings(data: dict[str, Any], key: str, where: str, *, nonempty=False) -> t
     if not ok or (nonempty and not value):
         raise ConfigError(f"{where}: поле {key} - не список строк")
     return tuple(value)
+
+
+def _target_string(data: dict[str, Any], key: str, where: str, default: str) -> str:
+    value = data.get(key, default)
+    if not isinstance(value, str) or (key in data and not value.strip()):
+        raise ConfigError(f"{where}: поле target_env.{key} — нужна непустая строка")
+    return value
+
+
+def _target_list(data: dict[str, Any], key: str, where: str, *, required: bool = False) -> tuple[str, ...]:
+    items = data.get(key, [])
+    if not isinstance(items, list) or (required and not items):
+        raise ConfigError(f"{where}: поле target_env.{key} — неверный список команд или аргументов")
+    if not all(isinstance(item, str) and item.strip() for item in items):
+        raise ConfigError(f"{where}: поле target_env.{key} — нужны непустые строки")
+    return tuple(items)
+
+
+def _target_env(value: Any, where: str) -> TargetEnvSpec | None:
+    if value is None:
+        return None
+    allowed = {"image", "dockerfile", "workdir", "setup", "test_command", "env", "shell"}
+    if not isinstance(value, dict) or value.keys() - allowed:
+        raise ConfigError(f"{where}: поле target_env — нужен объект с допустимыми ключами")
+    if ("image" in value) == ("dockerfile" in value):
+        raise ConfigError(f"{where}: поле target_env — задай ровно одно из image и dockerfile")
+    image = _target_string(value, "image", where, "")
+    dockerfile = _target_string(value, "dockerfile", where, "")
+    if (
+        dockerfile.startswith("/")
+        or ".." in dockerfile.split("/")
+        or "\\" in dockerfile
+        or re.match(r"^[a-zA-Z]:", dockerfile)
+    ):
+        raise ConfigError(f"{where}: поле target_env.dockerfile — нужен относительный POSIX-путь без ..")
+    workdir = _target_string(value, "workdir", where, "/work")
+    setup = _target_list(value, "setup", where)
+    test_command = _target_list(value, "test_command", where, required=True)
+    env = value.get("env", {})
+    if not isinstance(env, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in env.items()):
+        raise ConfigError(f"{where}: поле target_env.env — нужен объект со строковыми ключами и значениями")
+    shell = _target_string(value, "shell", where, "bash")
+    if shell not in ("bash", "sh"):
+        raise ConfigError(f"{where}: поле target_env.shell — допустимы bash и sh")
+    return TargetEnvSpec(image, dockerfile, workdir, setup, test_command, env, shell)
 
 
 def _layout(value: Any, where: str) -> str:
@@ -175,13 +232,6 @@ def _gates(data: dict[str, Any], key: str, where: str) -> tuple[GateSpec, ...] |
     return tuple(out)
 
 
-def _limits(data: dict[str, Any], where: str) -> dict[str, int]:
-    limits = data.get("limits", {})
-    if not isinstance(limits, dict) or not all(isinstance(v, int) and not isinstance(v, bool) for v in limits.values()):
-        raise ConfigError(f"{where}: поле limits - не объект целых")
-    return limits
-
-
 def _read(path: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -201,26 +251,21 @@ def _pick(value: tuple[Any, ...] | None, fallback: tuple[Any, ...]) -> tuple[Any
 def _merge(preset: ProjectPreset, data: dict[str, Any], name: str, where: str) -> ProjectPreset:
     lists = {key: _strings(data, key, where) for key in LISTS}
     exclude = _strings(data, "exclude", where) or ()
+    limits = data.get("limits", {})
+    if not isinstance(limits, dict) or not all(isinstance(v, int) and not isinstance(v, bool) for v in limits.values()):
+        raise ConfigError(f"{where}: поле limits - не объект целых")
     return dataclasses.replace(
         preset,
         name=name,
-        limits={**preset.limits, **_limits(data, where)},
+        limits={**preset.limits, **limits},
         code_extensions=_pick(lists["code_extensions"], preset.code_extensions),
         test_patterns=_pick(lists["test_patterns"], preset.test_patterns),
         exclude=tuple(dict.fromkeys((*preset.exclude, *exclude))),
         lints=_lints(data["lint"], where) if "lint" in data else preset.lints,
         formatters=_pick(_gates(data, "formatters", where), preset.formatters),
         typecheck=_pick(_gates(data, "typecheck", where), preset.typecheck),
+        target_env=_target_env(data["target_env"], where) if "target_env" in data else preset.target_env,
     )
-
-
-def _match(data: dict[str, Any], where: str) -> tuple[tuple[str, ...], tuple[str, ...]] | None:
-    match = data.get("match")
-    if match is None:
-        return None
-    if not isinstance(match, dict):
-        raise ConfigError(f"{where}: поле match - не объект")
-    return _strings(match, "remotes", where) or (), _strings(match, "dirs", where) or ()
 
 
 def _remote_key(value: str) -> str:
@@ -228,23 +273,32 @@ def _remote_key(value: str) -> str:
     return key.removesuffix(".git").rstrip("/")
 
 
-def _matches(match: tuple[tuple[str, ...], tuple[str, ...]], info: RepoInfo) -> bool:
-    have = _remote_key(info.remote)
-    if any(have and _remote_key(w) and _remote_key(w) in have for w in match[0]):
-        return True
-    return any(name.lower() == info.name.lower() for name in match[1])
-
-
-def load_project(info: RepoInfo, *, folder: Path | None = None) -> ProjectPreset:
-    """default.json и первый по имени файла проект с совпавшим match; читается при каждом вызове."""
+def load_project(info: RepoInfo | None = None, *, folder: Path | None = None, name: str | None = None) -> ProjectPreset:
+    """default.json и выбранный проект: по имени файла или по первому совпавшему match."""
     folder = PROJECTS if folder is None else folder
     empty = ProjectPreset("default", {}, (), (), (), ())
     preset = _merge(empty, _read(folder / "default.json"), "default", "default.json")
+    if name is not None:
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name):
+            raise ConfigError("недопустимое имя проектного пресета")
+        path = folder / f"{name}.json"
+        return preset if name == "default" else _merge(preset, _read(path), name, path.name)
+    if info is None:
+        raise ConfigError("для выбора пресета нужен репозиторий или имя проекта")
+    origin, repo_name = _remote_key(info.remote), info.name.lower()
     for path in sorted(folder.glob("*.json"), key=lambda p: p.name):
         if path.name.lower() == "default.json":
             continue
         data = _read(path)
-        match = _match(data, path.name)
-        if match is not None and _matches(match, info):
+        match = data.get("match")
+        if match is None:
+            continue
+        if not isinstance(match, dict):
+            raise ConfigError(f"{path.name}: поле match - не объект")
+        remotes = _strings(match, "remotes", path.name) or ()
+        dirs = _strings(match, "dirs", path.name) or ()
+        if any(remote and remote in origin for remote in map(_remote_key, remotes)) or repo_name in map(
+            str.lower, dirs
+        ):
             return _merge(preset, data, path.stem, path.name)
     return preset

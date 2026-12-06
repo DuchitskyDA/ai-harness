@@ -1,0 +1,11 @@
+{
+  "opencode": {
+    "tails": [
+      "deepseek",
+      "glm",
+      "kimi",
+      "minimax",
+      "qwen"
+    ]
+  }
+}

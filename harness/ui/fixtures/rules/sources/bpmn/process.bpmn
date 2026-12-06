@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" id="Defs_1">
+  <bpmn:process id="Process_1">
+    <bpmn:task id="Task_create" name="Создать &#34;объект&#34;"/>
+    <bpmn:textAnnotation id="Note_1"><bpmn:text>Код из ERP&#10;не меняется</bpmn:text></bpmn:textAnnotation>
+  </bpmn:process>
+</bpmn:definitions>

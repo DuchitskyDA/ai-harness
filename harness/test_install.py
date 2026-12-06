@@ -1,8 +1,8 @@
 """Новая установка: временный HOME, копия репозитория, все внешние операции fake."""
 
-import ast
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -14,6 +14,7 @@ import pytest
 HARNESS = Path(__file__).resolve().parent
 REPO = HARNESS.parent
 sys.path.insert(0, str(HARNESS))
+import build_core
 import hook_spec
 import install
 import install_files
@@ -22,13 +23,12 @@ BUILTINS = ["Fixture rule alpha\nsecond line", "Fixture rule beta"]
 # пустой hard_deny Claude Code читает как «не задано» и возвращает встроенные (проверено 21.10)
 HARD_STUB = json.loads((REPO / "claude" / "settings.example.json").read_text(encoding="utf-8"))["autoMode"]["hard_deny"]
 REPO_PARTS = (
-    "claude/agents",
     "claude/skills",
     "claude/settings.example.json",
     "claude/statusline-command.sh",
-    "harness/DIGEST.md",
-    "harness/DIGEST.codex.md",
-    "harness/profiles",
+    "harness/core",
+    "harness/ui/package-lock.json",
+    "plugins/harness-local/.claude-plugin",
 )
 
 
@@ -40,6 +40,14 @@ def make_repo(root: Path) -> Path:
             shutil.copytree(source, target)
         else:
             shutil.copy2(source, target)
+    ui = root / "harness/ui"
+    version = json.loads((ui / "package-lock.json").read_bytes())["packages"]["node_modules/playwright-core"]["version"]
+    package = ui / "node_modules/playwright-core"
+    put_json(package / "package.json", {"version": version})
+    put_json(
+        package / "browsers.json",
+        {"browsers": [{"name": name, "revision": "1"} for name in install.install_dependencies.UI_BROWSERS]},
+    )
     return root
 
 
@@ -49,9 +57,9 @@ def repo(tmp_path_factory):
 
 
 class Fake:
-    """subprocess.run и shutil.which установщика: только claude defaults и git config."""
+    """subprocess.run и shutil.which установщика: claude defaults, git config и npm root -g."""
 
-    def __init__(self, builtins=None, hooks_path=()):
+    def __init__(self, npm_root, builtins=None, hooks_path=()):
         self.defaults = {
             "allow": [],
             "soft_deny": [],
@@ -60,6 +68,8 @@ class Fake:
         }
         self.hooks_path, self.calls = list(hooks_path), []
         self.stdout = None
+        self.npm_root = npm_root
+        self.npm_status = 0
 
     def run(self, argv, **kwargs):
         self.calls.append(list(argv))
@@ -72,14 +82,27 @@ class Fake:
         if argv[0] == "git" and "--unset-all" in argv:
             self.hooks_path = []
             return subprocess.CompletedProcess(argv, 0, "", "")
+        if list(argv) == ["npm", "root", "-g"]:
+            return subprocess.CompletedProcess(argv, self.npm_status, str(self.npm_root), "")
         raise AssertionError(f"unexpected command {argv}")
 
 
 @pytest.fixture
 def fake(monkeypatch, tmp_path):
-    fake = Fake()
+    npm_root = tmp_path / "global"
+    put_json(
+        npm_root / "@playwright/mcp/package.json", {"version": install.install_dependencies.PLAYWRIGHT_MCP_VERSION}
+    )
+    browsers = tmp_path / "browsers"
+    for name in install.install_dependencies.UI_BROWSERS:
+        directory = browsers / f"{name.replace('-', '_')}-1"
+        directory.mkdir(parents=True)
+        (directory / "chrome.exe").touch()
+    fake = Fake(npm_root)
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(browsers))
+    monkeypatch.setenv("HARNESS_WORK_ROOT", str(tmp_path / "other-checkouts"))
     monkeypatch.setattr(subprocess, "run", fake.run)
-    monkeypatch.setattr(shutil, "which", lambda name: {"claude": "claude", "git": "git"}.get(name))
+    monkeypatch.setattr(shutil, "which", lambda name: name if name in {"claude", "git", "npm", "node"} else None)
     return fake
 
 
@@ -125,9 +148,6 @@ def own_handlers(data, event):
     return [h for e in data["hooks"].get(event, []) for h in e["hooks"] if hook_spec.is_stale_harness_hook(h)]
 
 
-# --- Risky: регрессионные свидетели base -------------------------------------------------
-
-
 def test_identical_write_does_not_touch_file_or_backup(home, repo):
     target = home / ".claude" / "settings.json"
     target.parent.mkdir()
@@ -147,34 +167,13 @@ def test_builtin_hard_deny_copied_before_emptying(home, repo, fake):
     assert any(argv[-2:] == ["auto-mode", "defaults"] for argv in fake.calls)
 
 
-def imported_names(source):
-    names = []
-    for item in ast.walk(ast.parse(source)):
-        if isinstance(item, ast.Import):
-            names.extend(n.name for n in item.names)
-        elif isinstance(item, ast.ImportFrom):
-            names.append(item.module)
-    return names
-
-
-def test_installer_has_no_role_compiler_import():
-    names = imported_names((HARNESS / "install.py").read_text(encoding="utf-8-sig"))
-    assert "agent_profiles" not in names, "installer imports legacy compiler"
-
-
-# --- Ситуация -> ожидаемо ------------------------------------------------------------------
-
-
 def test_apply_fresh_home(home, repo, fake, capsys):
     code, result = apply(home, repo, capsys)
     data = settings(home)
-    assert (code, result["status"]) == (0, "installed")
-    counts = (
-        len(list((home / ".claude" / "agents").glob("*.md"))),
-        len(list((home / ".codex" / "agents").glob("*.toml"))),
-        len(list((home / ".agents" / "skills").glob("*/SKILL.md"))),
-    )
-    assert counts == (4, 2, 6)
+    assert (code, result["status"], result["dependencies"]) == (0, "installed", {"playwright": "present"})
+    installed_skills = {p.parent.name for p in (home / ".agents" / "skills").glob("*/SKILL.md")}
+    source_skills = {p.parent.name for p in (repo / "claude" / "skills").glob("*/SKILL.md")}
+    assert installed_skills == source_skills and "ui-audit" in installed_skills
     assert install_files.same_path(home / ".harness", repo / "harness")
     assert (
         data["model"],
@@ -185,12 +184,166 @@ def test_apply_fresh_home(home, repo, fake, capsys):
     assert data["autoMode"]["soft_deny"][:3] == ["$defaults", *BUILTINS] and data["autoMode"]["hard_deny"] == HARD_STUB
 
 
-def test_codex_files_without_config(home, repo, fake):
+def test_claude_settings_template_has_no_advisor_model(repo):
+    template = json.loads((repo / "claude" / "settings.example.json").read_text(encoding="utf-8"))
+    assert "advisorModel" not in template
+
+
+@pytest.fixture
+def without_claude(monkeypatch, fake):
+    monkeypatch.setattr(shutil, "which", lambda name: name if name in {"git", "npm", "node"} else None)
+    return fake
+
+
+def test_apply_without_claude_installs_remaining_components(home, repo, without_claude, capsys):
+    code = install.main(["--apply"], home=home, repo=repo)
+    output = capsys.readouterr()
+    result = json.loads(output.out.splitlines()[-1])
+    assert "claude CLI not found" in output.err
+    assert (code, result["status"], result["dependencies"]) == (0, "installed", {"playwright": "present"})
+    assert result["claude_settings"] == "skipped (claude CLI not found)" and result["changed"] > 0
+    assert (Path(result["backup"]) / ".codex/config.toml").is_file()
+    assert ["npm", "root", "-g"] in without_claude.calls
+    assert install_files.same_path(home / ".harness", repo / "harness")
+    expected_files = (
+        ".claude/CLAUDE.md",
+        ".claude/agents/worker.md",
+        ".codex/AGENTS.md",
+        ".codex/agents/worker.toml",
+        ".codex/config.toml",
+        ".codex/hooks.json",
+        ".gemini/config/hooks.json",
+        ".gemini/GEMINI.md",
+        ".config/opencode/AGENTS.md",
+    )
+    installed_files = {entry.relative_to(home).as_posix() for entry in map(Path, snapshot(home))}
+    assert installed_files.issuperset(expected_files)
+    assert list((home / ".agents" / "skills").glob("*/SKILL.md"))
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_apply_without_claude_leaves_settings_alone(home, repo, without_claude, existing):
+    old = {home / ".claude/settings.json": b"owner settings", home / install.BUILTIN_DENY: b"owner deny rules"}
+    if existing:
+        for path, content in old.items():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(content)
     assert apply(home, repo)[0] == 0
-    codex = home / ".codex"
-    assert (codex / "AGENTS.md").read_bytes() == (repo / "harness" / "DIGEST.codex.md").read_bytes()
-    assert sorted(p.name for p in (codex / "agents").iterdir()) == ["adversarial.toml", "ops.toml"]
-    assert not (codex / "config.toml").exists()
+    assert {path: path.read_bytes() for path in old if path.exists()} == (old if existing else {})
+    assert all("auto-mode" not in command for command in without_claude.calls)
+
+
+@pytest.mark.parametrize(
+    "profile",
+    [
+        ("claude", "anthropic", "CLAUDE.md"),
+        ("codex", "openai", "AGENTS.md"),
+    ],
+)
+def test_installed_files_match_core(home, repo, fake, profile):
+    runtime, vendor, digest_name = profile
+    assert apply(home, repo)[0] == 0
+    core = repo / "harness" / "core"
+    target = home / f".{runtime}"
+    assert (target / digest_name).read_bytes() == build_core.digest(runtime, vendor, core_dir=core).encode("utf-8")
+    actual = {path.name: path.read_bytes() for path in (target / "agents").iterdir()}
+    expected = {name: text.encode("utf-8") for name, text in build_core.roles(runtime, core_dir=core).items()}
+    assert actual == expected
+
+
+def test_apply_creates_only_managed_opencode_rules(home, repo, fake):
+    config = home / ".config"
+
+    assert apply(home, repo)[0] == 0
+
+    assert set(snapshot(config)) == {str(config / "opencode" / "AGENTS.md")}
+
+
+def test_apply_leaves_unmanaged_config_alone(home, repo, fake):
+    config = home / ".config"
+    opencode = config / "opencode"
+    plant(config / "owner-settings.json", opencode / "opencode.jsonc", opencode / "plugins" / "owner.js")
+    before = snapshot(config)
+
+    assert apply(home, repo)[0] == 0
+
+    after = snapshot(config)
+    assert after.pop(str(opencode / "AGENTS.md"))[0]
+    assert after == before
+
+
+def test_install_antigravity(home, repo, fake, capsys):
+    gemini = home / ".gemini"
+    put_json(gemini / "settings.json", {"owner": True})
+    put_json(gemini / "config" / "other.json", {"owner": True})
+    before = snapshot(gemini)
+
+    code, result = apply(home, repo, capsys)
+
+    assert code == 0
+    assert not (Path(result["backup"]) / ".gemini").exists()
+    expected = build_core.digest("antigravity", "google", core_dir=repo / "harness" / "core")
+    digest = gemini / "GEMINI.md"
+    assert digest.read_bytes() == expected.encode("utf-8")
+    skills = gemini / "config" / "skills"
+    assert install_files.link_target(skills) is not None
+    assert install_files.same_path(skills, home / ".agents" / "skills")
+    after = snapshot(gemini)
+    del after[str(digest)]
+    del after[str(gemini / "config" / "hooks.json")]
+    del after[str(gemini / "config" / "mcp_config.json")]
+    assert after == before
+
+
+def antigravity_command(script: Path) -> str:
+    if sys.platform == "win32":
+        return f'python -X utf8 -B "{script}"'
+    return f"python3 -X utf8 -B {shlex.quote(str(script))}"
+
+
+def test_antigravity_hooks_merge_and_reapply(home, repo, without_claude, capsys):
+    hooks = home / ".gemini" / "config" / "hooks.json"
+    foreign = {"project": {"PreToolUse": [{"matcher": "*", "hooks": []}]}}
+    put_json(hooks, {**foreign, "harness": {"old": True}})
+
+    code, first = apply(home, repo, capsys)
+
+    assert code == 0
+    script = home / ".harness" / "hooks" / "antigravity_hooks.py"
+    handler = {"type": "command", "command": antigravity_command(script), "timeout": 10}
+    assert json.loads(hooks.read_bytes()) == {
+        **foreign,
+        "harness": {
+            "SessionStart": [handler],
+            "PreToolUse": [{"matcher": "run_command", "hooks": [handler]}],
+            "PostToolUse": [
+                {
+                    "matcher": "run_command|mcp_t3-code_pull_request_create|mcp_t3-code_pull_request_update",
+                    "hooks": [handler],
+                }
+            ],
+            "Stop": [handler],
+        },
+    }
+    assert first["backup"] is not None
+    before = snapshot(home)
+    code, second = apply(home, repo, capsys)
+    assert (code, second["changed"], second["backup"]) == (0, 0, None)
+    assert snapshot(home) == before
+
+
+@pytest.mark.parametrize("invalid", ["{broken", "[]", "null"])
+def test_invalid_antigravity_hooks_fail_in_preflight(home, repo, without_claude, capsys, invalid):
+    hooks = home / ".gemini" / "config" / "hooks.json"
+    hooks.parent.mkdir(parents=True)
+    hooks.write_text(invalid, encoding="utf-8")
+    before = snapshot(home)
+
+    assert install.main(["--apply"], home=home, repo=repo) == 1
+
+    error = capsys.readouterr().err
+    assert "preflight" in error and "hooks.json" in error
+    assert snapshot(home) == before
 
 
 def test_merge_preserves_owner_fields(home, repo, fake):
@@ -251,6 +404,7 @@ FORMER_ALLOW = [
 ]
 FORMER_ENVIRONMENT = [
     "Owner-authorized autonomous project work. Read-only SSH, production databases, credentials and access configuration may be inspected. Do not disclose secrets.",
+    "Non-sensitive changes and ordinary Git operations within assigned work are authorized. Significant client-impacting changes require explicit user or scoped task authorization. Brief routine Xray restart/reload is authorized.",
     "Mandatory shared workflow and boundaries: ~/.harness/POLICY.md and skill flow. Never bypass a blocking hook or permissions.",
 ]
 
@@ -295,9 +449,7 @@ def test_defaults_verbatim_stable_union(home, repo, fake):
 
 def break_defaults(case, fake, monkeypatch):
     hard = {"nolist": None, "empty": [], "blank": [""], "object": [{}], "defaults": ["$defaults"]}
-    if case == "missing":
-        monkeypatch.setattr(shutil, "which", lambda name: None)
-    elif case in hard:
+    if case in hard:
         fake.stdout = json.dumps({} if hard[case] is None else {"hard_deny": hard[case]})
     else:
         fake.stdout = "not json" if case == "json" else None
@@ -314,7 +466,7 @@ def break_defaults(case, fake, monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "case", ["missing", "nonzero", "timeout", "oserror", "json", "nolist", "empty", "blank", "object", "defaults"]
+    "case", ["nonzero", "timeout", "oserror", "json", "nolist", "empty", "blank", "object", "defaults"]
 )
 def test_invalid_defaults_fail_closed(home, repo, fake, monkeypatch, case):
     target = home / ".claude" / "settings.json"
@@ -323,7 +475,7 @@ def test_invalid_defaults_fail_closed(home, repo, fake, monkeypatch, case):
     break_defaults(case, fake, monkeypatch)
     assert apply(home, repo)[0] == 1
     assert (target.read_bytes(), target.stat().st_mtime_ns) == before
-    assert not (home / ".claude" / "CLAUDE.md").exists()
+    assert not (home / ".claude" / "CLAUDE.md").exists() and ["npm", "root", "-g"] not in fake.calls
 
 
 @pytest.mark.parametrize(
@@ -424,25 +576,37 @@ def test_codex_strip_only(home, repo, fake):
     )
     assert apply(home, repo)[0] == 0
     data = json.loads(hooks.read_text(encoding="utf-8"))
-    assert data == {"other": 1, "hooks": {"Stop": [{"hooks": [FOREIGN]}]}}
+    assert data["other"] == 1 and data["hooks"]["Stop"][0] == {"hooks": [FOREIGN]}
+    assert set(data["hooks"]) == {"SessionStart", "PostToolUse", "UserPromptSubmit", "Stop", "SessionEnd"}
     hooks.unlink()
-    assert apply(home, repo)[0] == 0 and not hooks.exists()
+    assert apply(home, repo)[0] == 0 and hooks.is_file()
 
 
 def test_retired_lsp_disabled(home, repo, fake):
     put_json(
         home / ".claude" / "settings.json",
-        {"enabledPlugins": {"typescript-lsp@claude-plugins-official": True, "mine@x": True}},
+        {
+            "enabledPlugins": {
+                "typescript-lsp@claude-plugins-official": True,
+                "pyright-quiet@harness-local": True,
+                "mine@x": True,
+            }
+        },
     )
     assert apply(home, repo)[0] == 0
     plugins = settings(home)["enabledPlugins"]
-    assert (plugins["typescript-lsp@claude-plugins-official"], plugins["mine@x"]) == (False, True)
+    assert (
+        plugins["typescript-lsp@claude-plugins-official"],
+        plugins["pyright-quiet@harness-local"],
+        plugins["mine@x"],
+    ) == (False, False, True)
 
 
 def test_retired_lsp_not_added_to_fresh_config(home, repo, fake):
     assert apply(home, repo)[0] == 0
     plugins = settings(home)["enabledPlugins"]
     assert plugins["typescript-lsp@claude-plugins-official"] is False
+    assert "pyright-quiet@harness-local" not in plugins
 
 
 @pytest.mark.parametrize("style,expected", [("harness", None), ("mine", "mine")])
@@ -493,6 +657,9 @@ def test_render_posix_quotes_paths():
     command = rendered["hooks"]["Stop"][0]["hooks"][0]["command"]
     assert shlex_split(command) == ["python3", "-X", "utf8", "-B", f"{home}/.harness/hooks/notification.py"]
     assert shlex_split(rendered["statusLine"]["command"])[1] == "/Volumes/my disk/repo/claude/statusline-command.sh"
+    assert (
+        rendered["env"]["CLAUDE_CODE_PLUGIN_DIRS"] == "/Volumes/my disk/repo/plugins/harness-local/plugins/harness-pult"
+    )
 
 
 def test_harness_link(home, repo, fake, capsys):
@@ -543,6 +710,40 @@ def test_no_write_through_links(home, repo, fake, tmp_path):
     install_files.make_link(home / ".claude", outside)
     assert apply(home, repo)[0] == 1
     assert list(outside.iterdir()) == []
+
+
+@pytest.fixture(
+    params=[
+        (".gemini", "outside"),
+        (".gemini/config", "outside"),
+        (".gemini/config", "home/.agents"),
+        (".gemini/config", "home/.Agents"),
+        (".gemini/config", "home/.codex"),
+        (".gemini/config", "home/shared"),
+    ]
+)
+def antigravity_skills_alias(home, repo, request):
+    parent, location = request.param
+    target = home.parent / location
+    skills = home.parent / location.lower() / "skills"
+    plant(skills / "owner" / "SKILL.md")
+    if not target.is_dir():
+        pytest.skip("directory names are case-sensitive on this filesystem")
+    if location == "home/.codex":
+        shutil.copytree(repo / "claude" / "skills" / "flow", skills / "flow")
+    if location == "home/shared":
+        install_files.make_link(home / ".codex" / "skills", skills)
+    install_files.make_link(home / parent, target)
+    return skills
+
+
+def test_antigravity_rejects_unsafe_parent(home, repo, fake, capsys, antigravity_skills_alias):
+    before = snapshot(home.parent)
+
+    assert apply(home, repo)[0] == 1
+    assert "install: preflight: unsafe target" in capsys.readouterr().err
+    assert install_files.link_target(antigravity_skills_alias) is None
+    assert snapshot(home.parent) == before and fake.calls == []
 
 
 def test_no_write_through_file_link(home, repo, fake, tmp_path):
@@ -600,22 +801,16 @@ def retired_beads(request, home, tmp_path):
     return payload
 
 
-def test_skills_retire_beads_removed(home, repo, fake, retired_beads):
-    assert apply(home, repo)[0] == 0
-    assert not os.path.lexists(home / ".agents" / "skills" / "beads")
-    assert not os.path.lexists(home / ".codex" / "skills" / "beads")
-    assert not os.path.lexists(home / ".claude" / "skills" / "beads")
-
-
-def test_skills_retire_beads_keeps_payload_with_backup(home, repo, fake, retired_beads):
-    assert apply(home, repo)[0] == 0
+def test_skills_retire_beads_with_backup_and_preserve_payload(home, repo, fake, retired_beads, capsys):
+    code, installed = apply(home, repo, capsys)
+    assert code == 0
+    retired = [home / runtime / "skills/beads" for runtime in (".agents", ".codex", ".claude")]
+    assert not any(map(os.path.lexists, retired))
     assert (retired_beads / "SKILL.md").read_text(encoding="utf-8") == "old"
-    assert list((home / ".codex" / "backups").rglob("SKILL.md")), "retired skill removed without backup"
-
-
-def test_skills_retire_beads_idempotent(home, repo, fake, retired_beads):
-    assert apply(home, repo)[0] == 0
-    assert apply(home, repo)[0] == 0 and not os.path.lexists(home / ".agents" / "skills" / "beads")
+    assert (Path(installed["backup"]) / ".codex/skills/beads/SKILL.md").is_file()
+    code, repeated = apply(home, repo, capsys)
+    assert (code, repeated["changed"]) == (0, 0)
+    assert not any(map(os.path.lexists, retired))
 
 
 def test_skills_conflict_refused(home, repo, fake):
@@ -646,7 +841,11 @@ def test_apply_twice_is_noop(home, repo, fake, capsys):
     code, result = apply(home, repo, capsys)
     assert (code, result["changed"], result["backup"], result["status"]) == (0, 0, None, "unchanged")
     assert snapshot(home) == before
-    assert [argv[-2:] for argv in fake.calls[calls:]] == [["auto-mode", "defaults"], ["--get-all", "core.hooksPath"]]
+    assert [argv[-2:] for argv in fake.calls[calls:]] == [
+        ["auto-mode", "defaults"],
+        ["--get-all", "core.hooksPath"],
+        ["root", "-g"],
+    ]
 
 
 def test_defaults_version_change(home, repo, fake, capsys):
@@ -660,20 +859,16 @@ def test_defaults_version_change(home, repo, fake, capsys):
     assert apply(home, repo, capsys)[1]["changed"] == 0
 
 
-def test_restart_after_partial_failure(home, repo, fake, capsys, monkeypatch):
-    remove_git_hooks = install.install_repo.remove_git_hooks
-
-    def failing(*args):
-        raise RuntimeError("git config exited 1")
-
-    monkeypatch.setattr(install.install_repo, "remove_git_hooks", failing)
+def test_restart_after_partial_failure(home, repo, fake, capsys):
+    fake.npm_status = 1
     put_json(home / ".claude" / "settings.json", {"mine": 1})
     assert apply(home, repo)[0] == 1
     err = capsys.readouterr().err
-    assert "install: git hooksPath: git config exited 1" in err and "backup: " in err and "settings" in err
-    monkeypatch.setattr(install.install_repo, "remove_git_hooks", remove_git_hooks)
+    assert "install: dependencies: npm root -g exited 1" in err and "backup: " in err and "settings" in err
+    fake.npm_status = 0
     assert apply(home, repo)[0] == 0
-    assert len(own_handlers(settings(home), "Stop")) == 1 and settings(home)["mine"] == 1
+    stop_scripts = sorted(Path(handler_argv(handler)[-1]).name for handler in own_handlers(settings(home), "Stop"))
+    assert stop_scripts == ["notification.py"] and settings(home)["mine"] == 1
 
 
 def test_remove_local_hooks_path(home, repo, fake, capsys):
@@ -706,9 +901,13 @@ def test_checkout_change_requires_preparation(home, tmp_path, fake):
 def test_cli_contract(home, repo, fake, capsys):
     assert install.main([], home=home, repo=repo) == 0
     assert (list(home.iterdir()), fake.calls) == ([], [])
+    plan = capsys.readouterr().out
+    assert all(
+        entry in plan
+        for entry in ("nothing written", "~/.gemini/GEMINI.md", "~/.gemini/config/skills -> ~/.agents/skills")
+    )
     assert install.main(["--help"], home=home, repo=repo) == 0
     assert install.main(["--check-projects"], home=home, repo=repo) == 2
-    assert "nothing written" in capsys.readouterr().out
 
 
 def plant(*paths):
@@ -717,35 +916,54 @@ def plant(*paths):
         path.write_text("old", encoding="utf-8")
 
 
-def test_retired_roles_removed(home, repo, fake):
+def test_retired_roles_removed(home, repo, fake, capsys):
     claude, codex = home / ".claude" / "agents", home / ".codex" / "agents"
     plant(
         claude / "spec.md",
         claude / "complex.md",
         claude / "mine.md",
         codex / "worker.toml",
+        codex / "codex-worker.toml",
+        codex / "adversarial.toml",
+        codex / "implementer.toml",
         codex / "complex.toml",
         codex / "mine.toml",
     )
-    assert apply(home, repo)[0] == 0
-    assert sorted(p.stem for p in claude.iterdir()) == sorted(
-        [p.stem for p in (repo / "claude" / "agents").glob("*.md")] + ["mine"]
-    )
-    assert sorted(p.stem for p in codex.iterdir()) == ["adversarial", "mine", "ops"]
-
-
-def test_memory_links(home, fake, capsys, tmp_path):
-    # память проектов в поставку не входит: проект-пример кладётся в копию клона
-    repo = make_repo(tmp_path / "with-memory" / "repo")
-    project = "my-app"
-    (repo / "claude" / "projects" / project / "memory").mkdir(parents=True)
-    memory = home / ".claude" / "projects" / project / "memory"
-    memory.mkdir(parents=True)
-    (memory / "old.md").write_text("old", encoding="utf-8")
     code, result = apply(home, repo, capsys)
-    assert code == 0 and install_files.same_path(memory, repo / "claude" / "projects" / project / "memory")
-    backup = Path(result["backup"]) / ".claude" / "projects" / project / "memory" / "old.md"
-    assert backup.read_text(encoding="utf-8") == "old"
+    assert code == 0
+    core = repo / "harness" / "core"
+    assert {p.name for p in claude.iterdir()} == set(build_core.roles("claude", core_dir=core)) | {"mine.md"}
+    assert {p.name for p in codex.iterdir()} == set(build_core.roles("codex", core_dir=core)) | {"mine.toml"}
+    assert {name: (codex / name).read_text(encoding="utf-8") for name in ("worker.toml", "mine.toml")} == {
+        "worker.toml": build_core.roles("codex", core_dir=core)["worker.toml"],
+        "mine.toml": "old",
+    }
+    saved = Path(result["backup"])
+    assert (saved / ".codex" / "agents" / "codex-worker.toml").read_text(encoding="utf-8") == "old"
+
+
+@pytest.fixture
+def project_memory(home, tmp_path):
+    repo = make_repo(tmp_path / "repo")
+    (repo / "claude" / "projects" / "project" / "memory").mkdir(parents=True)
+    return repo, home / ".claude" / "projects" / "project" / "memory"
+
+
+def test_apply_does_not_link_project_memory(home, fake, project_memory):
+    repo, memory = project_memory
+    assert apply(home, repo)[0] == 0
+    assert not os.path.lexists(memory)
+
+
+def test_apply_keeps_project_memory_link(home, tmp_path, fake, project_memory):
+    repo, memory = project_memory
+    original = tmp_path / "owner-memory"
+    original.mkdir()
+    install_files.make_link(memory, original)
+    link_target = install_files.link_target(memory)
+
+    assert apply(home, repo)[0] == 0
+    assert install_files.link_target(memory) == link_target
 
 
 def test_shell_wrappers_call_installer():

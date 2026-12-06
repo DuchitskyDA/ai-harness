@@ -27,14 +27,15 @@ async function lint(code, filePath, rule) {
   return found.map((v) => ({ ruleId: v.rule, message: v.message, severity: 2, messageId: messageId(ruleName, v.message) }));
 }
 
-// У layer-import три messageId с одним текстом: в выводе oxlint они неразличимы, проверяется правило.
+// У layer-import одинаковые тексты диагностик, поэтому проверяется имя правила.
 const withId = new Set(['harness/fsd-import']);
 const ids = (messages) => messages.map((m) => (withId.has(m.ruleId) ? `${m.ruleId}:${m.messageId}` : m.ruleId));
 
-test('плагин называется harness и несёт пять правил', () => {
+test('плагин называется harness и регистрирует новые правила вместе с прежними', () => {
   assert.equal(plugin.meta.name, 'harness');
   assert.deepEqual(Object.keys(plugin.rules).sort(), [
-    'fsd-import', 'layer-import', 'max-params', 'no-loop-in-test', 'one-render-per-test',
+    'fsd-import', 'layer-import', 'max-params', 'no-internal-mock', 'no-loop-in-test',
+    'no-source-regex-test', 'one-render-per-test',
   ]);
 });
 
@@ -160,9 +161,91 @@ test('layer-import: import type данных, и данные из репози�
   assert.deepEqual(await liLint("import { PrismaClient } from '@prisma/client';", 'src/orders.repository.ts'), []);
 });
 
-test('layer-import: контроллер -> репозиторий — skip', async () => {
-  const m = await liLint("import { R } from './orders.repository';", 'src/orders.controller.ts');
-  assert.deepEqual(ids(m), ['harness/layer-import']);
+test('layer-import: контроллер может импортировать репозиторий напрямую', async () => {
+  assert.deepEqual(await liLint("import { R } from './orders.repository';", 'src/orders.controller.ts'), []);
+});
+
+test('no-internal-mock: запрет внутренних модулей для vi.mock, vi.doMock и jest.mock', async () => {
+  const found = await lint(`
+    vi.mock('./orders.service');
+    vi.doMock('../orders/model');
+    jest.mock('@/features/users/model');
+    vi.mock('~/redistribution');
+    vi.mock('src/orders/model');
+    vi.mock('./capillary');
+  `, spec, 'no-internal-mock');
+  assert.deepEqual(ids(found), Array(6).fill('harness/no-internal-mock'));
+});
+
+test('no-internal-mock: внешние пакеты, адаптеры и комментарии разрешены', async () => {
+  const found = await lint(`
+    vi.mock('@vendor/packages');
+    vi.doMock('node:fs');
+    vi.mock('./prisma.service');
+    vi.mock('./httpClient');
+    vi.mock('./apiClient');
+    vi.mock('./prismaClient');
+    vi.mock('./dbClient');
+    vi.mock('@/shared/api/orders');
+    vi.mock('~/adapters/auth-client');
+    jest.mock('../email-transport');
+    vi.mock('./orders.model'); // boundary-mock: договор внешней интеграции
+    // boundary-mock: договор внешней интеграции
+    vi.doMock('./orders.service');
+    vi.mock(moduleName);
+    jest.doMock('./orders.service');
+  `, spec, 'no-internal-mock');
+  assert.deepEqual(found, []);
+});
+
+test('no-internal-mock: комментарий действует только на своей и следующей строке', async () => {
+  const found = await lint(`
+    // boundary-mock: далеко от вызова
+
+    vi.mock('./orders.model');
+    vi.mock('./orders.service', () => 'boundary-mock: строка');
+  `, spec, 'no-internal-mock');
+  assert.deepEqual(ids(found), Array(2).fill('harness/no-internal-mock'));
+});
+
+test('no-source-regex-test: чтение исходников напрямую, через join, resolve и new URL', async () => {
+  const found = await lint(`
+    readFileSync('../src/service.ts', 'utf8');
+    fs.readFileSync(path.join('..', 'apps', 'web', 'view.tsx'));
+    fs.readFileSync(path.resolve('.', 'src', 'view.tsx'));
+    fs.readFileSync(join('src', 'view.tsx'));
+    fsPromises.readFile(new URL('../packages/client.js', import.meta.url));
+    readFile('../scripts/task.py');
+    fs.readFileSync('../deploy/start.sh');
+  `, spec, 'no-source-regex-test');
+  assert.deepEqual(ids(found), Array(7).fill('harness/no-source-regex-test'));
+});
+
+test('no-source-regex-test: данные, фикстуры и чтение по переменной разрешены', async () => {
+  const found = await lint(`
+    readFile('src/schema.json');
+    readFile('apps/readme.md');
+    readFile('packages/schema.sql');
+    readFile('deploy/config.yaml');
+    readFile(path.join('src', 'fixtures', 'sample.ts'));
+    readFile('fixtures/src/sample.mjs');
+    readFile('tmp/output.jsx');
+    readFile(filePath);
+    readFile(path.join(tmpDir, 'src', 'a.ts'));
+    readFile(path.resolve(dir, 'src', 'a.ts'));
+    readFile(join(dir, 'src', 'a.ts'));
+  `, spec, 'no-source-regex-test');
+  assert.deepEqual(found, []);
+});
+
+test('no-source-regex-test: маркеры AST и контракта действуют на весь файл', async () => {
+  assert.deepEqual(await lint("readFile('src/a.ts'); // ast-guard", spec, 'no-source-regex-test'), []);
+  assert.deepEqual(await lint("/* source-contract */\nfs.readFileSync('src/a.ts');", spec, 'no-source-regex-test'), []);
+});
+
+test('no-source-regex-test: маркер в строковом литерале не считается комментарием', async () => {
+  const found = await lint("const note = 'ast-guard'; readFile('src/a.ts');", spec, 'no-source-regex-test');
+  assert.deepEqual(ids(found), ['harness/no-source-regex-test']);
 });
 
 test('layer-import: репозиторий -> сервис — up; соседние слои вниз чисты', async () => {

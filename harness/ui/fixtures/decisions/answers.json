@@ -1,0 +1,5 @@
+{ "version": 1, "answers": [
+  { "card": "dispute:R-006", "choice": "side2", "date": "2026-10-16" },
+  { "card": "finding:objects.spec.ts > код объекта", "choice": "bug", "rule": "R-002", "date": "2026-10-16" },
+  { "card": "finding:api.spec.ts > список объектов", "choice": "expected", "rule": "R-004", "text": "Список пуст до синхронизации", "date": "2026-10-16" }
+] }

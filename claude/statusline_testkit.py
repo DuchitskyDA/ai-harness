@@ -1,10 +1,4 @@
-"""Shared kit for the statusline tests (test_statusline.py, test_statusline_layout.py).
-
-Design exception for the tests that use it: they run `sh statusline-command.sh`
-as a subprocess (run_statusline, shims), because the object under test is the
-shell script itself. No network, no real ~/.claude data: HOME is redirected to
-a fresh temp directory for every invocation.
-"""
+"""Isolated subprocess runner for the real statusline shell and jq modules."""
 
 import json
 import os
@@ -13,97 +7,59 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from functools import cache
+from pathlib import Path
 
-SCRIPT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "statusline-command.sh")
+SCRIPT_PATH = Path(__file__).with_name("statusline-command.sh").resolve()
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+GREEN = "\x1b[0;38;5;115m"
+YELLOW = "\x1b[0;38;5;222m"
+RED = "\x1b[0;38;5;210m"
+DIM = "\x1b[0;38;5;152m"
+RESET = "\x1b[0m"
 
 
 def _find_sh():
-    """Resolve `sh` once: PATH first, else sh.exe bundled with Git for Windows
-    (<git>/../../usr/bin or <git>/../usr/bin relative to the git executable).
-    """
-    found = shutil.which("sh")
-    if found:
-        return found
-    git = shutil.which("git")
-    if git:
-        gitdir = os.path.dirname(os.path.abspath(git))
-        for rel in (("..", "..", "usr", "bin"), ("..", "usr", "bin")):
-            cand = os.path.normpath(os.path.join(gitdir, *rel, "sh.exe"))
-            if os.path.isfile(cand):
-                return cand
+    if sh := shutil.which("sh"):
+        return sh
+    if git := shutil.which("git"):
+        for root in Path(git).parents[:2]:
+            sh = root / "usr" / "bin" / "sh.exe"
+            if sh.is_file():
+                return str(sh)
     return None
 
 
 SH = _find_sh()
 
 
-def _sh_env(env):
-    """Append sh's own directory to PATH so coreutils (date, awk, basename)
-    resolve even when sh was found outside PATH (Git for Windows usr/bin).
-    Appended, so shim directories still win the lookup.
-    """
-    if SH:
-        env["PATH"] = env.get("PATH", "") + os.pathsep + os.path.dirname(SH)
+def sh_env():
+    env = os.environ.copy()
+    env["PATH"] = os.pathsep.join((env.get("PATH", ""), str(Path(SH).parent)))
     return env
 
 
-ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
-
-GREEN = "\x1b[0;38;5;115m"
-YELLOW = "\x1b[0;38;5;222m"
-RED = "\x1b[0;38;5;210m"
-DIM = "\x1b[0;38;5;152m"
-WHITE = "[0;38;5;255m"
-CYAN = "[0;38;5;117m"
-RESET = "\x1b[0m"
+@cache
+def has_jq(path, localappdata):
+    probe = r"""
+command -v jq >/dev/null 2>&1 && exit 0
+case "$(uname -s)" in
+  Darwin) PATH="$PATH:/opt/homebrew/bin:/usr/local/bin" ;;
+  MINGW*|MSYS*|CYGWIN*) PATH="$PATH:${LOCALAPPDATA//\\//}/Microsoft/WinGet/Links" ;;
+esac
+command -v jq >/dev/null 2>&1
+"""
+    env = sh_env() | {"PATH": path, "LOCALAPPDATA": localappdata}
+    return subprocess.run([SH, "-c", probe], env=env, timeout=10, check=False).returncode == 0
 
 
 def iso_ts(dt):
-    """Format a UTC datetime like the transcripts Claude Code writes:
-    2026-09-11T00:00:01.000Z
-    """
-    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+    return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
-def to_sh_path(path):
-    """Convert a native filesystem path to the form `sh` can exec on this host.
-
-    No-op on POSIX hosts. On Windows the shims run under Git Bash's sh, where
-    the canonical exec-able form of `C:\\foo\\bar.exe` is `/c/foo/bar.exe`;
-    `cygpath -u` is preferred when it is on PATH, with a manual drive-letter
-    rewrite as fallback.
-
-    The date shims embed sys.executable through this instead of resolving
-    `command -v python3` inside the shim: on Windows that lookup hits the
-    Microsoft Store exec-alias stub (WindowsApps\\python3.exe) whenever
-    WindowsApps sits on PATH -- and `python3.exe` exists nowhere else on a
-    typical C:\\PythonXXX install. The stub prints "Python " to stderr and
-    exits 49 instead of running the code, so the result depended on the
-    launching shell's PATH composition. Measured 2026-09-13: `command -v
-    python3` inside sh -> /c/Users/.../WindowsApps/python3, stderr "Python ",
-    rc=49.
-    """
-    if not re.match(r"^[A-Za-z]:[\\/]", path):
-        return path
-    cygpath = shutil.which("cygpath")
-    if cygpath:
-        proc = subprocess.run(["cygpath", "-u", path], capture_output=True, text=True, timeout=10)
-        if proc.returncode == 0 and proc.stdout.strip():
-            return proc.stdout.strip()
-    m = re.match(r"^([A-Za-z]):[\\/]+(.*)$", path)
-    if m:
-        return "/" + m.group(1).lower() + "/" + m.group(2).replace("\\", "/")
-    return path.replace("\\", "/")
-
-
-def full_payload(now, cwd=None):
-    """Statusline input with every field the layout reads (Claude Code 2.1.296
-    shape). `now` is epoch seconds; the resets and the cache expiry hang off it.
-    `cwd` defaults to the process working directory; tests pass a temp dir so
-    the output carries no git branch.
-    """
+def full_payload(now, cwd):
     return {
-        "workspace": {"current_dir": cwd or os.getcwd()},
+        "workspace": {"current_dir": cwd},
         "model": {"display_name": "Opus 5.5"},
         "effort": {"level": "high"},
         "thinking": {"enabled": True},
@@ -129,145 +85,50 @@ def full_payload(now, cwd=None):
     }
 
 
-def missing(text, fragments):
-    """Fragments that do NOT occur in text (empty list = all present)."""
-    return [f for f in fragments if f not in text]
-
-
-def present(text, fragments):
-    """Fragments that DO occur in text (empty list = none present)."""
-    return [f for f in fragments if f in text]
-
-
 @unittest.skipIf(SH is None, "sh not found on PATH or in Git for Windows usr/bin")
 class StatuslineCase(unittest.TestCase):
-    """Base case: temp HOME and work dirs, script runner, shim helpers."""
+    requires_jq = True
 
     def setUp(self):
-        self.home_dir = tempfile.mkdtemp(prefix="statusline_home_")
-        os.makedirs(os.path.join(self.home_dir, ".claude"), exist_ok=True)
-        self.addCleanup(shutil.rmtree, self.home_dir, ignore_errors=True)
+        env = sh_env()
+        if self.requires_jq and not has_jq(env["PATH"], env.get("LOCALAPPDATA", "")):
+            self.skipTest("jq unavailable to sh")
+        tmp = tempfile.TemporaryDirectory(prefix="statusline_")
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.home_dir, self.work_dir = str(root / "home"), str(root / "work")
+        (root / "home" / ".claude").mkdir(parents=True)
+        (root / "work").mkdir()
 
-        self.work_dir = tempfile.mkdtemp(prefix="statusline_work_")
-        self.addCleanup(shutil.rmtree, self.work_dir, ignore_errors=True)
-
-    def make_clone(self):
-        """A fake clone: <root>/claude/statusline-command.sh (a copy of the real
-        script) with <root>/harness/runtime/state next to it -- the script finds
-        the harness state relative to its own path. Returns (script, state_dir).
-        """
-        root = tempfile.mkdtemp(prefix="statusline_clone_")
-        self.addCleanup(shutil.rmtree, root, ignore_errors=True)
-        os.makedirs(os.path.join(root, "claude"))
-        script = os.path.join(root, "claude", "statusline-command.sh")
-        shutil.copyfile(SCRIPT_PATH, script)
-        turns = "statusline-turns.jq"  # модуль раскладки (include через jq -L) лежит рядом
-        shutil.copyfile(os.path.join(os.path.dirname(SCRIPT_PATH), turns), os.path.join(root, "claude", turns))
-        state = os.path.join(root, "harness", "runtime", "state")
-        os.makedirs(state)
-        return script, state
-
-    def write_state(self, state_dir, session, name, text):
-        """Write state/<session>/<name>.json with raw `text` (may be broken JSON)."""
-        folder = os.path.join(state_dir, session)
-        os.makedirs(folder, exist_ok=True)
-        with open(os.path.join(folder, name + ".json"), "w", encoding="utf-8") as f:
-            f.write(text)
-
-    def run_statusline(self, payload, extra_path=None, columns=None, script=None):
-        """Run the script on `payload`; returns (rc, stdout, stderr, stdout
-        without ANSI). `columns=None` removes COLUMNS from the environment
-        (pytest may inherit one from the terminal); a value sets it as a
-        string. Output is read as bytes, so a stray CR stays visible.
-        """
-        env = os.environ.copy()
-        env["HOME"] = self.home_dir
+    def run_statusline(self, payload, extra_path=None, columns=None, script=SCRIPT_PATH):
+        env = sh_env()
+        env.update(HOME=self.home_dir, XDG_CACHE_HOME=str(Path(self.home_dir) / ".cache"))
         env.pop("COLUMNS", None)
         if columns is not None:
             env["COLUMNS"] = str(columns)
-        _sh_env(env)
         if extra_path:
-            # Prepended so a shim directory wins the PATH lookup over the
-            # real binaries later in PATH.
-            env["PATH"] = extra_path + os.pathsep + env.get("PATH", "")
+            env["PATH"] = os.pathsep.join((str(extra_path), env["PATH"]))
         proc = subprocess.run(
-            [SH, script or SCRIPT_PATH],
-            input=json.dumps(payload).encode("utf-8"),
-            capture_output=True,
-            timeout=30,
-            env=env,
+            [SH, script], input=json.dumps(payload).encode(), capture_output=True, timeout=30, env=env, check=False
         )
-        out = proc.stdout.decode("utf-8", errors="replace")
-        err = proc.stderr.decode("utf-8", errors="replace")
+        out, err = (data.decode("utf-8", "replace") for data in (proc.stdout, proc.stderr))
         return proc.returncode, out, err, ANSI_RE.sub("", out)
 
-    def real_bin(self, name):
-        """POSIX-style path to the real `name` binary, as `sh` itself would
-        resolve it -- used inside PATH-shim scripts so they can still do the
-        real computation via `exec`/subshell after validating the call shape.
-        """
-        proc = subprocess.run(
-            [SH, "-c", f"command -v {name}"], capture_output=True, text=True, timeout=30, env=_sh_env(os.environ.copy())
-        )
-        path = proc.stdout.strip()
-        self.assertTrue(path, msg=f"could not locate real `{name}` binary via sh; stderr={proc.stderr!r}")
-        return path
-
-    def write_shim(self, dirpath, name, content):
-        path = os.path.join(dirpath, name)
-        with open(path, "w", encoding="utf-8", newline="\n") as f:
-            f.write(content)
-        os.chmod(path, 0o755)
-        return path
-
-    def make_transcript(self, records, name="transcript.jsonl"):
-        path = os.path.join(self.work_dir, name)
-        with open(path, "w", encoding="utf-8") as f:
-            for r in records:
-                f.write(json.dumps(r) + "\n")
-        return path
-
-    def assert_clean_lines(self, rc, stdout, stderr, clean, count=4):
-        """Common contract: rc==0, empty stderr, no CR, exactly `count` lines.
-
-        Returns the ANSI-stripped lines (what callers pattern-match on); the
-        raw `stdout` with colour codes stays available to the caller for
-        colour assertions.
-        """
-        self.assertEqual(rc, 0, msg=f"non-zero exit; stderr={stderr!r} stdout={stdout!r}")
-        self.assertEqual(stderr, "", msg=f"unexpected stderr: {stderr!r}")
-        self.assertNotIn("\r", stdout, msg=f"CR in output: {stdout!r}")
+    def render(self, payload, *, count=4, **options):
+        rc, out, err, clean = self.run_statusline(payload, **options)
+        self.assertEqual((rc, err), (0, ""), out)
+        self.assertNotIn("\r", out)
         lines = clean.split("\n")
-        self.assertEqual(len(lines), count, msg=f"expected exactly {count} lines, got: {stdout!r}")
-        return lines
+        self.assertEqual(len(lines), count, out)
+        return out, lines
 
+    def write_shim(self, directory, name, content):
+        path = Path(directory) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("#!/bin/sh\n" + content, encoding="utf-8", newline="\n")
+        path.chmod(0o755)
 
-def foreign_os_violations(script_path=SCRIPT_PATH):
-    """OS-specific forms of the script used outside the `case "$OS_KIND"` arm
-    that guards them: `date -v` (Darwin), `date -d` (Windows/*), LOCALAPPDATA
-    and WinGet (Windows). Returns [(lineno, form, arm, line)].
-    """
-    arm_re = re.compile(r"^\s*(Darwin|Windows|\*)\)\s*(#.*)?$")
-    guarded = (
-        ("date -v", ("Darwin",)),
-        ("date -d", ("Windows", "*")),
-        ("LOCALAPPDATA", ("Windows",)),
-        ("WinGet", ("Windows",)),
-    )
-    with open(script_path, "r", encoding="utf-8") as f:
-        lines = f.readlines()
-
-    current_arm = None
-    found = []
-    for lineno, raw in enumerate(lines, start=1):
-        line = raw.rstrip("\n")
-        stripped = line.strip()
-        if re.match(r"^\s*case\b", line) or stripped in ("esac", ";;"):
-            current_arm = None
-            continue
-        m = arm_re.match(line)
-        if m:
-            current_arm = m.group(1)
-            continue
-        found += [(lineno, form, current_arm, line) for form, arms in guarded if form in line and current_arm not in arms]
-    return found
+    def make_transcript(self, records):
+        path = Path(self.work_dir) / "transcript.jsonl"
+        path.write_text("".join(json.dumps(row) + "\n" for row in records), encoding="utf-8")
+        return str(path)

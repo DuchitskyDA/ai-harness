@@ -15,8 +15,13 @@ _PUSH = re.compile(r'(?:^|[;&|(]\s*)git\s+(?:-C\s+(?P<c>"[^"]+"|\'[^\']+\'|\S+)\
 _CD = re.compile(r'(?:^|[;&|(]\s*)cd\s+(?P<d>"[^"]+"|\'[^\']+\'|\S+)\s*(?:&&|;)')
 
 
-def _unquote(token: str) -> str:
-    return shlex.split(token)[0] if token[:1] in "\"'" else token
+def shell_command(payload: dict) -> str | None:
+    """Команда PostToolUse у Claude Code и Codex."""
+    if payload.get("hook_event_name") != "PostToolUse" or payload.get("tool_name") not in ("Bash", "PowerShell"):
+        return None
+    tool_input = payload.get("tool_input")
+    command = tool_input.get("command") if isinstance(tool_input, dict) else None
+    return command if isinstance(command, str) else None
 
 
 def _git_toplevel(directory: str) -> str | None:
@@ -35,17 +40,18 @@ def _git_toplevel(directory: str) -> str | None:
 
 
 def handle(payload: dict, toplevel: Callable[[str], str | None] = _git_toplevel) -> dict | None:
-    command = str((payload.get("tool_input") or {}).get("command") or "")
+    command = shell_command(payload)
+    if not command:
+        return None
     push = _PUSH.search(command)
     if push is None or "--dry-run" in push.group("rest"):
         return None
     directory = str(payload.get("cwd") or ".")
     cds = [m for m in _CD.finditer(command) if m.start() < push.start()]
     cd = cds[-1] if cds else None
-    if push.group("c"):
-        directory = _unquote(push.group("c"))
-    elif cd:
-        directory = _unquote(cd.group("d"))
+    override = push.group("c") or (cd.group("d") if cd else None)
+    if override:
+        directory = shlex.split(override)[0] if override[:1] in "\"'" else override
     directory = str(Path(directory).expanduser())
     root = toplevel(directory) if Path(directory).is_dir() else None
     workflows = Path(root, ".github", "workflows") if root else None

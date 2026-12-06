@@ -1,4 +1,5 @@
 """PresetHook install: настоящая файловая система tmp_path, ответы Git подменены."""
+
 import importlib
 import importlib.util
 import os
@@ -36,10 +37,12 @@ def quoted(path: Path) -> str:
 def expected_wrapper(hook_module, hook: Path) -> bytes:
     script = Path(hook_module.__file__).resolve()
     backup = hook.with_name("pre-commit.harness-original")
-    return ("#!/bin/sh\n# harness-preset-hook-v1\n"
-            f"backup={quoted(backup)}\n"
-            'if [ -x "$backup" ]; then\n  "$backup" "$@" || exit $?\nfi\n'
-            f'exec python -X utf8 -B {quoted(script)} check --cwd .\n').encode()
+    return (
+        "#!/bin/sh\n# harness-preset-hook-v1\n"
+        f"backup={quoted(backup)}\n"
+        'if [ -x "$backup" ]; then\n  "$backup" "$@" || exit $?\nfi\n'
+        f"exec python -X utf8 -B {quoted(script)} check --cwd .\n"
+    ).encode()
 
 
 def install(hook_module, repo, cwd=None):

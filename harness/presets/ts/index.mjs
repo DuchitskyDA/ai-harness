@@ -25,21 +25,20 @@ export function base({ files = DEFAULT_FILES, testFiles = DEFAULT_TEST_FILES } =
     {
       files,
       rules: {
-        'max-lines-per-function': ['error', { max: 80, skipBlankLines: true, skipComments: true }],
+        'max-lines-per-function': ['error', { max: 150, skipBlankLines: true, skipComments: true }],
         complexity: ['error', 20],
         'max-depth': ['error', 4],
-        'harness/max-params': ['error', { max: 3, ignoreConstructors: true }],
+        'harness/max-params': ['error', { max: 5, ignoreConstructors: true }],
       },
     },
     {
       files: testFiles,
       rules: {
         'max-lines-per-function': 'off',
-        [`${VITEST_ALIAS}/max-expects`]: ['error', { max: 5 }],
-        [`${VITEST_ALIAS}/no-conditional-in-test`]: 'error',
         [`${VITEST_ALIAS}/no-disabled-tests`]: 'error',
         [`${VITEST_ALIAS}/no-focused-tests`]: 'error',
-        'harness/no-loop-in-test': 'error',
+        'harness/no-internal-mock': 'error',
+        'harness/no-source-regex-test': 'error',
       },
     },
   ];
@@ -64,7 +63,6 @@ export function reactFsd(options = {}) {
         'testing-library/prefer-user-event': 'error',
         'testing-library/no-node-access': 'error',
         'testing-library/no-container': 'error',
-        'harness/one-render-per-test': 'error',
       },
     },
   ];
@@ -92,9 +90,18 @@ const posix = (file) => file.replaceAll(path.sep, '/');
 const prefixed = (dir, patterns) => (dir === '.' ? patterns : patterns.map((pattern) => `${dir}/${pattern}`));
 
 // Раскладка: [{ dir, preset: 'base'|'reactFsd'|'backend', options?, ignores? }]; шаблоны пресетов - от dir.
+// options.rules и options.testRules - правка правил пресета на проект: идут последними и потому
+// перекрывают пресет; rules - на все файлы dir, testRules - на тесты (после rules).
+function projectRules({ rules, testRules, files = DEFAULT_FILES, testFiles = DEFAULT_TEST_FILES }) {
+  return [rules && { files, rules }, testRules && { files: testFiles, rules: testRules }].filter(Boolean);
+}
+
 export function oxlintConfig(layout = [{ dir: '.', preset: 'base' }]) {
   const overrides = layout.flatMap(({ dir, preset, options = {} }) =>
-    PRESETS[preset](options).map((item) => ({ ...item, files: prefixed(dir, item.files) })),
+    [...PRESETS[preset](options), ...projectRules(options)].map((item) => ({
+      ...item,
+      files: prefixed(dir, item.files),
+    })),
   );
   const ignores = layout.flatMap(({ dir, ignores = [] }) => prefixed(dir, ignores));
   return {

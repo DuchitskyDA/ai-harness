@@ -25,13 +25,6 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _POPUP, _FOCUS = os.path.join(_HERE, "notify_popup.ps1"), os.path.join(_HERE, "notify_focus.py")
 
 
-def _read() -> object:
-    try:
-        return json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
-    except (ValueError, RecursionError):
-        return None
-
-
 def _valid(payload: object) -> TypeIs[dict]:
     if not isinstance(payload, dict):
         return False
@@ -52,8 +45,13 @@ def _line(text: object, fallback: str) -> str:
 
 
 def hosted(environ: Mapping[str, str]) -> bool:
-    """Сессию запустил Agent SDK (T3 и др.): уведомляет сам хост, окна оснастки лишние."""
-    return environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith(("sdk", "t3")) or "CLAUDE_AGENT_SDK_VERSION" in environ
+    """Сессию запустил T3 или Claude SDK: уведомляет сам хост."""
+    return (
+        bool(environ.get("T3CODE_THREAD_ID"))
+        or environ.get("CODEX_INTERNAL_ORIGINATOR_OVERRIDE") == "T3 Code"
+        or environ.get("CLAUDE_CODE_ENTRYPOINT", "").startswith(("sdk", "t3"))
+        or "CLAUDE_AGENT_SDK_VERSION" in environ
+    )
 
 
 def decide(payload: dict, in_host: bool = False) -> tuple[str, str] | str | None:
@@ -98,18 +96,11 @@ def close_session(session_id: str) -> None:
             k32.CloseHandle(handle)
 
 
-def _host() -> tuple[int, int] | None:
-    import notify_focus  # сосед по каталогу: у запущенного скрипта sys.path[0] - harness/hooks
-
-    return notify_focus.find_host()
-
-
-def _b64(text: str) -> str:
-    return base64.b64encode(text.encode("utf-8")).decode("ascii")
-
-
 def _launch_popup(title: str, body: str, session_id: str) -> None:
     """Окно отдельным процессом: хук не ждёт, окно живёт дольше таймаута хука."""
+    import notify_focus  # сосед по каталогу запущенного скрипта
+
+    encoded_title, encoded_body = (base64.b64encode(text.encode("utf-8")).decode("ascii") for text in (title, body))
     cmd = [
         "powershell.exe",
         "-NoProfile",
@@ -121,9 +112,9 @@ def _launch_popup(title: str, body: str, session_id: str) -> None:
         "-File",
         _POPUP,
         "-Title",
-        _b64(title),
+        encoded_title,
         "-Body",
-        _b64(body),
+        encoded_body,
         "-Session",
         _window_key(session_id),
         "-FocusPython",
@@ -131,7 +122,7 @@ def _launch_popup(title: str, body: str, session_id: str) -> None:
         "-FocusScript",
         _FOCUS,
     ]
-    host = _host()  # PID и время создания claude.exe - до отсоединения окна, пока хук жив
+    host = notify_focus.find_host()  # PID и время создания claude.exe - до отсоединения окна
     if host:
         cmd += ["-FocusPid", str(host[0]), "-FocusBorn", str(host[1])]
     # DETACHED_PROCESS нельзя: powershell.exe без консоли выходит сразу (проба u2rz);
@@ -158,12 +149,9 @@ def show(title: str, body: str, session_id: str) -> None:
     if sys.platform == "win32":
         _launch_popup(title, body, session_id)
     elif sys.platform == "darwin":
-
-        def esc(s: str) -> str:
-            return s.replace("\\", "\\\\").replace('"', '\\"')
-
+        escaped_title, escaped_body = (text.replace("\\", "\\\\").replace('"', '\\"') for text in (title, body))
         subprocess.run(
-            ["osascript", "-e", f'display notification "{esc(body)}" with title "{esc(title)}"'],
+            ["osascript", "-e", f'display notification "{escaped_body}" with title "{escaped_title}"'],
             timeout=10,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -172,7 +160,11 @@ def show(title: str, body: str, session_id: str) -> None:
 
 
 def main() -> int:
-    if not _valid(payload := _read()):
+    try:
+        payload = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
+    except (ValueError, RecursionError):
+        payload = None
+    if not _valid(payload):
         print("harness hooks: invalid input", file=sys.stderr)
         return 0
     result = decide(payload, hosted(os.environ))

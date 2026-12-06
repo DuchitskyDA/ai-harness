@@ -9,9 +9,6 @@ from pathlib import Path
 import pytest
 
 SKILLS = Path(__file__).resolve().parent.parent
-# Скиллы, написанные вне оснастки: их текст не наш, правила процесса к ним не относятся.
-# В открытый каркас сторонние скиллы не входят; свои добавляй сюда.
-EXTERNAL: set[str] = set()
 RETIRED = {
     "runner.py": r"runner\.py",
     "старый runtime": r"~/\.harness/runtime/",
@@ -35,9 +32,7 @@ def frontmatter(text):
 
 
 def own_markdown():
-    for path in sorted(SKILLS.rglob("*.md")):
-        if path.relative_to(SKILLS).parts[0] not in EXTERNAL:
-            yield path
+    return sorted(SKILLS.rglob("*.md"))
 
 
 def violations(pattern):

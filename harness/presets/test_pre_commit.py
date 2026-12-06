@@ -9,7 +9,7 @@ import types
 from typing import Any
 
 import pytest
-from presets_testkit import FakeRepo, json_tool, run_main
+from presets_testkit import FakeRepo, done, json_tool, run_main
 
 BAD_PY = "def f(a, b, c, d, e, g):\n    return a\n"
 GOOD_PY = "def f(a, b, c, d, e):\n    return a\n"
@@ -26,11 +26,35 @@ def main():
     return load("pre_commit").main
 
 
+class HeadRepo(FakeRepo):
+    def head(self, path: str, source: str | bytes):
+        self.blobs[f"HEAD:{path}"] = source.encode("utf-8") if isinstance(source, str) else source
+
+    def _git(self, args):
+        if args[:2] == ["diff", "--cached"] and "--diff-filter=A" in args:
+            added = [p for p in self.selection if f"HEAD:{p}" not in self.blobs]
+            return done(args, out=b"".join(p.encode("utf-8") + b"\0" for p in added))
+        return super()._git(args)
+
+
 @pytest.fixture
 def repo(tmp_path):
     root = tmp_path / "work"
     root.mkdir()
-    return FakeRepo(root)
+    return HeadRepo(root)
+
+
+@pytest.fixture
+def configure_preset(tmp_path, monkeypatch):
+    folder = tmp_path / "projects"
+    folder.mkdir()
+    monkeypatch.setattr(load("pre_commit_projects"), "PROJECTS", folder)
+
+    def write(**config):
+        preset = {"code_extensions": [".py", ".ts"], **config}
+        (folder / "default.json").write_text(json.dumps(preset), encoding="utf-8")
+
+    return write
 
 
 def check(main, repo, cwd=None) -> tuple[int, Any, str]:
@@ -79,13 +103,89 @@ def test_empty_stage_is_clean_without_node(main, repo):
     assert repo.argvs("node") == []
 
 
-def test_staged_debt_blocks_even_if_worktree_fixed(main, repo):
+def test_new_staged_debt_blocks_even_if_worktree_fixed(main, repo):
+    repo.head("a.py", GOOD_PY)
     (repo.root / "a.py").write_text(GOOD_PY, encoding="utf-8")
     repo.stage("a.py", "X = 1\n\n\n" + BAD_PY)
     code, result, _ = check(main, repo)
     assert (code, result["checked"]) == (1, 1)
     assert [(v["path"], v["line"], v["rule"]) for v in result["violations"]] == [("a.py", 4, "params")]
-    assert not any("HEAD" in arg for argv, _, _ in repo.calls for arg in argv)
+    assert "old" not in result
+
+
+def test_existing_debt_counts_after_unrelated_edit(main, repo):
+    repo.head("a.py", "\ufeff" + BAD_PY + "\ndef other():\n    return 1\n")
+    repo.stage("a.py", "\n" + BAD_PY + "\ndef other():\n    x = 1\n    return 1\n")
+    assert check(main, repo) == (0, {"checked": 1, "violations": [], "old": 1}, "")
+
+
+def test_only_later_duplicate_blocks(main, repo):
+    repo.head("a.py", BAD_PY)
+    repo.stage("a.py", BAD_PY + "\n" + BAD_PY)
+    code, result, _ = check(main, repo)
+    assert (code, result["old"]) == (1, 1)
+    assert [(v["line"], v["rule"]) for v in result["violations"]] == [(4, "params")]
+
+
+def test_changed_number_in_lint_message_counts_as_old(main, repo):
+    repo.head("a.py", "def long():\n" + "    a = 1\n" * 154)
+    repo.stage("a.py", "def long():\n" + "    a = 1\n" * 156)
+    assert check(main, repo)[:2] == (0, {"checked": 1, "violations": [], "old": 1})
+
+
+def test_non_utf8_head_has_no_baseline(main, repo):
+    repo.head("a.py", b"\xff")
+    repo.stage("a.py", BAD_PY)
+    code, result, _ = check(main, repo)
+    assert (code, [v["rule"] for v in result["violations"]]) == (1, ["params"])
+    assert "old" not in result
+
+
+def test_project_lint_groups_head_paths_with_same_coverage(main, repo, configure_preset):
+    configure_preset(
+        lint={"cwd": "web", "format": "oxlint-json", "paths": ["**/*.ts"], "layout": [{"dir": "src", "preset": "base"}]}
+    )
+    repo.head("web/a.ts", "old\n")
+    repo.stage("web/a.ts", "staged\n")
+    repo.stage("web/new.ts", "new\n")
+    repo.tools["node"] = json_tool([{**TS_VIOLATION, "path": "a.ts"}])
+    assert check(main, repo)[:2] == (0, {"checked": 2, "violations": [], "old": 1})
+    assert [json.loads(stdin)["files"] for argv, _, stdin in repo.calls if argv[0] == "node"] == [
+        [{"path": "a.ts", "source": "staged\n"}, {"path": "new.ts", "source": "new\n"}],
+        [{"path": "a.ts", "source": "old\n"}],
+    ]
+
+
+def test_existing_fallback_ts_debt_counts_as_old(main, repo):
+    repo.head("web/a.ts", "old\n")
+    repo.stage("web/a.ts", "staged\n")
+    repo.tools["node"] = json_tool([TS_VIOLATION])
+    assert check(main, repo)[:2] == (0, {"checked": 1, "violations": [], "old": 1})
+
+
+def test_existing_format_error_blocks(main, repo, configure_preset):
+    configure_preset(formatters=[{"stdin_command": ["fmt", "{file}"], "paths": ["*.py"]}])
+    repo.head("a.py", "A=1\n")
+    repo.stage("a.py", "A=2\n")
+    repo.tools["fmt"] = lambda argv, cwd, stdin: (0, b"A = 2\n")
+    code, result, _ = check(main, repo)
+    assert (code, [v["rule"] for v in result["violations"]]) == (1, ["format"])
+    assert "old" not in result
+    assert len(repo.argvs("fmt")) == 1
+
+
+def test_existing_type_error_blocks(main, repo, configure_preset):
+    configure_preset(typecheck=[{"command": ["tsc"], "format": "tsc", "paths": ["*.ts"]}])
+    source = "const a: number = 'bad';\n"
+    repo.head("a.ts", source)
+    repo.stage("a.ts", source + "\n")
+    (repo.root / "a.ts").write_text(source + "\n", encoding="utf-8")
+    repo.tools["tsc"] = lambda argv, cwd, stdin: (1, b"a.ts(1,1): error TS2322: Type bad.\n")
+    repo.tools["node"] = json_tool([])
+    code, result, _ = check(main, repo)
+    assert (code, [v["rule"] for v in result["violations"]]) == (1, ["TS2322"])
+    assert "old" not in result
+    assert len(repo.argvs("tsc")) == 1
 
 
 def test_staged_clean_passes_even_if_worktree_bad(main, repo):
@@ -109,7 +209,7 @@ def test_symlink_and_gitlink_skipped_without_reading(main, repo, mode):
     assert [a for a in repo.argvs("git") if a[1] == "cat-file"] == []
 
 
-def test_executable_file_checked(main, repo):
+def test_executable_file_checked_in_unborn_repo(main, repo):
     repo.stage("run.py", BAD_PY, mode="100755")
     assert check(main, repo)[0] == 1
 
@@ -274,6 +374,7 @@ def test_default_runner_timeout_exit_2(monkeypatch, repo):
 
 
 def test_rename_checks_new_path_only(main, repo):
+    repo.head("old.py", BAD_PY)
     repo.stage("new.py", BAD_PY)
     result = check(main, repo)[1]
     assert [v["path"] for v in result["violations"]] == ["new.py"]

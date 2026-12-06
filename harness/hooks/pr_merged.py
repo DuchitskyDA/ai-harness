@@ -20,7 +20,7 @@ _GITLAB = re.compile(r"https://(?P<host>[^/\s]+)/(?P<path>\S+?)/-/merge_requests
 
 # url -> (состояние merged|closed|open, коммит слияния или "", ветка base или "")
 State = Callable[[str], tuple[str, str, str]]
-# base среди них или неизвестен - слияние в основную; иначе - PR волны в ветку эпика
+# base среди них или неизвестен - слияние в основную; иначе - PR тикета в ветку эпика
 MAIN_BRANCHES = ("main", "master", "develop")
 
 
@@ -59,27 +59,28 @@ def remember(session_id: str, url: str) -> None:
         save(session_id, [*urls, url])
 
 
-def _run(cmd: list[str]) -> str:
-    done = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=8, check=True)
-    return done.stdout
-
-
 def host_state(url: str) -> tuple[str, str, str]:
-    if _GITHUB.fullmatch(url):
-        data = json.loads(_run(["gh", "pr", "view", url, "--json", "state,mergeCommit,baseRefName"]))
-        return data["state"].lower(), (data.get("mergeCommit") or {}).get("oid", ""), str(data.get("baseRefName") or "")
-    mr = _GITLAB.fullmatch(url)
-    if mr is None:
+    github = _GITHUB.fullmatch(url)
+    if github:
+        cmd = ["gh", "pr", "view", url, "--json", "state,mergeCommit,baseRefName"]
+    elif mr := _GITLAB.fullmatch(url):
+        endpoint = f"projects/{quote(mr['path'], safe='')}/merge_requests/{mr['n']}"
+        cmd = ["glab", "api", "--hostname", mr["host"], endpoint]
+    else:
         return "closed", "", ""
-    endpoint = f"projects/{quote(mr['path'], safe='')}/merge_requests/{mr['n']}"
-    data = json.loads(_run(["glab", "api", "--hostname", mr["host"], endpoint]))
+    done = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", timeout=8, check=True)
+    data = json.loads(done.stdout)
+    if github:
+        return data["state"].lower(), (data.get("mergeCommit") or {}).get("oid", ""), str(data.get("baseRefName") or "")
     commit = str(data.get("squash_commit_sha") or data.get("merge_commit_sha") or "")
     status = str(data["state"])
     return ("open" if status in ("opened", "locked") else status), commit, str(data.get("target_branch") or "")
 
 
 def handle(payload: dict, state: State = host_state) -> dict | None:
-    session_id = str(payload.get("session_id") or "")
+    session_id = payload.get("session_id")
+    if not isinstance(session_id, str):
+        return None
     urls = load(session_id)
     if not urls:
         return None
@@ -104,11 +105,11 @@ def handle(payload: dict, state: State = host_state) -> dict | None:
     save(session_id, left)
     if not notes:
         return None
-    steps = []  # волны раньше основной: уборка после слияния эпика удаляет копию ветки эпика
+    steps = []  # тикеты раньше основной: уборка после слияния эпика удаляет копию ветки эпика
     if waves:
         steps.append(
-            f"после слияния волны: в копии ветки {', '.join(dict.fromkeys(waves))} git pull --ff-only, удали ветку "
-            "и worktree волны и её тикетов (эпик уже слит и копии нет - пропусти); install.py и ci_watch - "
+            f"после слияния тикета: в копии ветки {', '.join(dict.fromkeys(waves))} git pull --ff-only, удали ветку "
+            "и worktree тикета (эпик уже слит и копии нет - пропусти); install.py и ci_watch - "
             "только после слияния эпика в основную"
         )
     if main_merged:

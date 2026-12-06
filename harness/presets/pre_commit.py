@@ -1,7 +1,7 @@
 """PresetHook: ручное подключение пресетов к локальному pre-commit и проверка индекса.
 
 python -X utf8 -B pre_commit.py install --cwd <repo>  - локальный неотслеживаемый hook (0/2)
-python -X utf8 -B pre_commit.py check --cwd <repo>    - JSON {checked, violations}; 0/1/2
+python -X utf8 -B pre_commit.py check --cwd <repo>    - JSON {checked, violations, old?}; 0/1/2
 Проверяются полные staged тексты; code_lines/test_lines - ориентир, при коммите не применяются.
 Ошибки - код 2 и строка stderr «presets: ...», stdout пуст.
 """
@@ -18,14 +18,16 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TextIO
 
-from pre_commit_checks import check_sources
-from pre_commit_git import (
+from pre_commit_checks import (
     Runner,
     assert_unchanged,
+    check_sources,
     git,
     git_path,
+    read_head_sources,
     read_snapshot,
     repo_info,
+    repo_paths,
 )
 from pre_commit_projects import load_project
 
@@ -50,29 +52,17 @@ def default_run(argv: Sequence[str], cwd: Path, stdin: bytes | None) -> subproce
     )
 
 
-def _parse(argv: Sequence[str]) -> tuple[str, Path]:
-    if len(argv) != 3 or argv[0] not in ("install", "check") or argv[1] != "--cwd" or not argv[2]:
-        raise ValueError("использование: pre_commit.py (install|check) --cwd <repo>")
-    cwd = Path(argv[2])
-    if not cwd.is_dir():
-        raise ValueError(f"нет каталога {cwd}")
-    return argv[0], cwd
-
-
-def _locate(cwd: Path, run: Runner) -> tuple[Path, Path]:
-    """(корень worktree, общий git-dir); не-Git и bare - ValueError."""
-    root = git_path(run, cwd, "--show-toplevel")
-    return root, git_path(run, root, "--path-format=absolute", "--git-common-dir")
-
-
 def _check(cwd: Path, run: Runner) -> tuple[int, str]:
-    root, common = _locate(cwd, run)
+    root, common = repo_paths(cwd, run)
     preset = load_project(repo_info(root, common, run))
     snapshot = read_snapshot(root, run, preset=preset)
-    found = check_sources(snapshot.files, root, run, preset=preset)
+    head = read_head_sources(snapshot.files, root, run)
+    found, old = check_sources(snapshot.files, head, root, run, preset=preset)
     assert_unchanged(root, snapshot, run)
     found = sorted(found, key=lambda v: (v["path"], v["line"], v["rule"]))
     result = {"checked": len(snapshot.files), "violations": found}
+    if old:
+        result["old"] = old
     return (1 if found else 0), json.dumps(result, ensure_ascii=False)
 
 
@@ -94,10 +84,6 @@ def wrapper(hook: Path) -> bytes:
     ).encode("utf-8")
 
 
-def _inside(path: Path, *folders: Path) -> bool:
-    return any(path.is_relative_to(folder) for folder in folders)
-
-
 def _tracked(run: Runner, root: Path, path: Path) -> bool:
     if not path.is_relative_to(root):
         return False
@@ -107,10 +93,10 @@ def _tracked(run: Runner, root: Path, path: Path) -> bool:
 
 def _plan(cwd: Path, run: Runner) -> tuple[Path, bytes]:
     """Цель hook и его текст; все отказы - до любой записи."""
-    root, common = _locate(cwd, run)
+    root, common = repo_paths(cwd, run)
     hook = git_path(run, root, "--path-format=absolute", "--git-path", "hooks/pre-commit")
     root, common, hook = root.resolve(), common.resolve(), hook.parent.resolve() / hook.name
-    if not _inside(hook, common, root) or str(hook.parent.as_posix()).startswith("/dev/null"):
+    if not (hook.is_relative_to(common) or hook.is_relative_to(root)) or hook.parent.as_posix().startswith("/dev/null"):
         raise ValueError(f"hooks вне репозитория ({hook.parent}); общий hooksPath не перенастраивается")
     backup = hook.with_name(BACKUP)
     if hook.is_symlink() or backup.is_symlink():
@@ -166,7 +152,12 @@ def main(
     run = run or default_run
     out, err = stdout or sys.stdout, stderr or sys.stderr
     try:
-        command, cwd = _parse(sys.argv[1:] if argv is None else list(argv))
+        args = sys.argv[1:] if argv is None else argv
+        if len(args) != 3 or args[0] not in ("install", "check") or args[1] != "--cwd" or not args[2]:
+            raise ValueError("использование: pre_commit.py (install|check) --cwd <repo>")
+        command, cwd = args[0], Path(args[2])
+        if not cwd.is_dir():
+            raise ValueError(f"нет каталога {cwd}")
         code, text = (_install if command == "install" else _check)(cwd, run)
     except (ValueError, OSError, subprocess.SubprocessError) as error:
         err.write(f"presets: {str(error).splitlines()[0] if str(error) else type(error).__name__}\n")

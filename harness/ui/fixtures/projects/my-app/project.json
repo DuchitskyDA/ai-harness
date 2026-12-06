@@ -1,0 +1,11 @@
+{
+  "name": "my-app",
+  "match": {
+    "remotes": [
+      "example.invalid/harness/ui-fixture"
+    ]
+  },
+  "frontDir": "app",
+  "designDoc": "DESIGN.md",
+  "css": { "entry": "src/index.css" }
+}

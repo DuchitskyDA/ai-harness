@@ -2,7 +2,8 @@
   "env": {
     "PYTHONUTF8": "1",
     "PYTHONIOENCODING": "utf-8",
-    "CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS": "15000"
+    "CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS": "15000",
+    "CLAUDE_CODE_PLUGIN_DIRS": "{{REPO}}/plugins/harness-local/plugins/harness-pult"
   },
   "attribution": {
     "commit": "",
@@ -10,6 +11,7 @@
     "sessionUrl": false
   },
   "includeCoAuthoredBy": false,
+  "autoMemoryEnabled": false,
   "autoCompactEnabled": true,
   "autoCompactWindow": 250000,
   "permissions": {
@@ -143,6 +145,7 @@
     "firecrawl@claude-plugins-official": false,
     "sentry@claude-plugins-official": false,
     "cc-plugin-you-should-know@builtin": true,
+    "ponytail@harness-local": false,
     "warp@claude-code-warp": true
   },
   "effortLevel": "medium",
@@ -159,6 +162,9 @@
     },
     "claude-fable-5-1": {
       "effortLevel": "low"
+    },
+    "claude-fable-5-2": {
+      "autoCompactWindow": 500000
     }
   },
   "tui": "fullscreen",
@@ -179,8 +185,6 @@
     "soft_deny": [
       "$defaults",
       "Do not modify or write to the infra repository without explicit authorization for the action and target; read-only access is allowed.",
-      "my-app only: do not push or merge master or develop without explicit owner direction; master changes go through a merge request.",
-      "my-app only: do not edit CI configuration or pipeline scripts without explicit owner authorization.",
       "Do not install software on the owner computer without explicit owner authorization.",
       "Do not change client data, payments, access rights or perform irreversible operations without explicit scoped authorization.",
       "Do not generate synthetic CPU, memory or disk load, including busy loops or stress tools."

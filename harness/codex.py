@@ -1,7 +1,7 @@
 """CodexRun: блокирующий запуск `codex exec` по профилю роли.
 
-python -X utf8 -B ~/.harness/codex.py --role adversarial|ops --task <файл|->
-    --cwd <каталог> [--label <id>] [--timeout <секунды>] [--sandbox ...] [--out-dir <каталог>]
+python -X utf8 -B ~/.harness/codex.py --role reviewer|ops|secops --task <файл|->
+    --cwd <каталог> [--effort <уровень>] [--label <id>] [--timeout <секунды>] [--sandbox ...] [--out-dir <каталог>]
 
 Профиль ~/.codex/agents/<роль>.toml даёт model, effort и инструкции; инструкции
 и task уходят в stdin. Ответ - last-<run>.md, вывод Codex - live-<run>.log.
@@ -22,14 +22,19 @@ import subprocess
 import sys
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
+if __package__:
+    from ._common import IS_WIN, read_utf8, state_dir
+else:
+    from _common import IS_WIN, read_utf8, state_dir
+
 import tomllib
 
-ROLES = ("adversarial", "ops")
-FAST_ROLES = frozenset({"ops"})  # adversarial (ревью) — без Fast
+ROLES = ("reviewer", "ops", "secops")
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
 SANDBOXES = ("read-only", "workspace-write", "danger-full-access")
 DEFAULT_SANDBOX = "danger-full-access"
 DEFAULT_TIMEOUT = 7200.0
@@ -50,16 +55,11 @@ class RoleProfile:
     model: str
     effort: str | None
     instructions: str
-    fast: bool = False
 
 
 class _Parser(argparse.ArgumentParser):
     def error(self, message: str):  # type: ignore[override]
         raise UsageError(f"ошибка аргументов: {message}")
-
-
-def _is_windows() -> bool:
-    return sys.platform == "win32"
 
 
 def _timeout(text: str) -> float:
@@ -95,6 +95,7 @@ def _out_dir(text: str) -> Path:
 def _parse(argv: list[str] | None) -> argparse.Namespace:
     parser = _Parser(prog="codex.py", allow_abbrev=False, description="Блокирующий запуск codex exec по профилю роли.")
     parser.add_argument("--role", required=True, choices=ROLES)
+    parser.add_argument("--effort", choices=EFFORTS, help="переопределяет effort из профиля роли")
     parser.add_argument("--task", required=True, help="UTF-8 файл поручения или '-' для stdin")
     parser.add_argument("--cwd", required=True, type=_directory)
     parser.add_argument("--label", type=_label, help="только метка каталога артефактов")
@@ -106,7 +107,7 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
 
 def _read_task(source: str) -> str:
     try:
-        text = sys.stdin.read() if source == "-" else Path(source).read_bytes().decode("utf-8-sig")
+        text = sys.stdin.read() if source == "-" else read_utf8(Path(source))
     except (OSError, UnicodeDecodeError) as exc:
         raise UsageError(f"ошибка аргументов: task не прочитан ({type(exc).__name__}): {source}") from None
     text = text.removeprefix("﻿")
@@ -125,7 +126,7 @@ def _optional_str(data: dict, key: str, path: Path) -> str:
 def _load_profile(role: str) -> RoleProfile:
     path = Path.home() / ".codex" / "agents" / f"{role}.toml"
     try:
-        data = tomllib.loads(path.read_bytes().decode("utf-8-sig"))
+        data = tomllib.loads(read_utf8(path))
     except OSError:
         raise UsageError(f"ошибка профиля: не найден или недоступен: {path}") from None
     except (UnicodeDecodeError, tomllib.TOMLDecodeError):
@@ -135,11 +136,7 @@ def _load_profile(role: str) -> RoleProfile:
         raise UsageError(f"ошибка профиля: нет непустой строки model: {path}")
     effort = _optional_str(data, "model_reasoning_effort", path).strip() or None
     instructions = _optional_str(data, "developer_instructions", path)
-    return RoleProfile(model.strip(), effort, instructions, role in FAST_ROLES)
-
-
-def _toml_quoted(name: str) -> str:
-    return json.dumps(name, ensure_ascii=False)  # JSON-строка - корректная базовая строка TOML
+    return RoleProfile(model.strip(), effort, instructions)
 
 
 def _codex_config() -> dict:
@@ -153,47 +150,37 @@ def _codex_config() -> dict:
 
 def _disabled_config_args() -> list[str]:
     """Выключение MCP и плагинов пользовательского config.toml только на этот запуск."""
+    # JSON basic strings are also TOML basic strings.
     data, args = _codex_config(), []
     servers = data.get("mcp_servers")
     for name, cfg in servers.items() if isinstance(servers, dict) else ():
         if not (isinstance(cfg, dict) and cfg.get("enabled") is False):
-            key = name if _BARE_KEY.fullmatch(name) else _toml_quoted(name)
+            key = name if _BARE_KEY.fullmatch(name) else json.dumps(name, ensure_ascii=False)
             args += ["-c", f"mcp_servers.{key}.enabled=false"]
     plugins = data.get("plugins")
     for name, cfg in plugins.items() if isinstance(plugins, dict) else ():
         if isinstance(cfg, dict) and cfg.get("enabled") is True:
-            args += ["-c", f"plugins.{_toml_quoted(name)}.enabled=false"]
+            args += ["-c", f"plugins.{json.dumps(name, ensure_ascii=False)}.enabled=false"]
     return args
 
 
-def _build_argv(profile: RoleProfile, cwd: Path, last_path: Path, sandbox: str, codex_bin: str) -> list[str]:
-    argv = [codex_bin, "exec", "--json", "-m", profile.model]
-    if profile.fast:
-        argv += ["-c", 'service_tier="fast"']
+def _build_argv(
+    profile: RoleProfile, args: argparse.Namespace, last_path: Path, codex_bin: str, windows: bool
+) -> list[str]:
+    argv = [codex_bin, "exec", "--json", "-m", profile.model, "-c", 'service_tier="default"']
     if profile.effort:
-        argv += ["-c", f"model_reasoning_effort={_toml_quoted(profile.effort)}"]
-    argv += ["-s", sandbox, "-C", str(cwd), "-o", str(last_path), "--skip-git-repo-check"]
-    if _is_windows() and sandbox != "danger-full-access":
+        argv += ["-c", f"model_reasoning_effort={json.dumps(profile.effort, ensure_ascii=False)}"]
+    argv += ["-s", args.sandbox, "-C", str(args.cwd), "-o", str(last_path), "--skip-git-repo-check"]
+    if windows and args.sandbox != "danger-full-access":
         argv += ["-c", 'windows.sandbox="unelevated"']  # elevated-песочница падает (codex#46388)
     return argv + _disabled_config_args() + ["-"]
-
-
-def _findings_root() -> Path:
-    if _is_windows():
-        local = os.environ.get("LOCALAPPDATA")
-        return (Path(local) if local else Path.home() / "AppData" / "Local") / "harness" / "findings"
-    return Path.home() / ".local" / "state" / "harness" / "findings"
-
-
-def _new_run_id() -> str:
-    return f"{datetime.now(timezone.utc):%Y%m%dT%H%M%S%fZ}-{uuid.uuid4().hex}"
 
 
 def _reserve_run(out_dir: Path):
     """Новый run: live создаётся эксклюзивно, чужой live или last не перезаписываются."""
     out_dir.mkdir(parents=True, exist_ok=True)
     for _ in range(RUN_ATTEMPTS):
-        run = _new_run_id()
+        run = f"{datetime.now(timezone.utc):%Y%m%dT%H%M%S%fZ}-{uuid.uuid4().hex}"
         live, last = out_dir / f"live-{run}.log", out_dir / f"last-{run}.md"
         if last.exists():
             continue
@@ -204,18 +191,14 @@ def _reserve_run(out_dir: Path):
     raise FileExistsError(f"не найден свободный run в {out_dir}")
 
 
-def _left(deadline: float) -> float:
-    return max(deadline - time.monotonic(), 0.01)
-
-
-def _signal_child(proc: subprocess.Popen, deadline: float) -> bool:
+def _signal_child(proc: subprocess.Popen, deadline: float, windows: bool) -> bool:
     """Сигнал только своему ребёнку; False - остановить не удалось."""
-    if _is_windows():
+    if windows:
         done = subprocess.run(
             ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
             shell=False,
             capture_output=True,
-            timeout=_left(deadline),
+            timeout=max(deadline - time.monotonic(), 0.01),
             check=False,
         )
         return done.returncode == 0 or proc.poll() is not None
@@ -225,13 +208,13 @@ def _signal_child(proc: subprocess.Popen, deadline: float) -> bool:
     return True
 
 
-def _stop_process(proc: subprocess.Popen) -> None:
+def _stop_process(proc: subprocess.Popen, windows: bool) -> None:
     deadline = time.monotonic() + CLEANUP_BUDGET
     if proc.poll() is not None:
         return
     try:
-        stopped = _signal_child(proc, deadline)
-        proc.communicate(timeout=_left(deadline))
+        stopped = _signal_child(proc, deadline, windows)
+        proc.communicate(timeout=max(deadline - time.monotonic(), 0.01))
     except ProcessLookupError:
         return  # ребёнок уже завершился
     except (OSError, subprocess.SubprocessError) as exc:
@@ -241,47 +224,47 @@ def _stop_process(proc: subprocess.Popen) -> None:
         print(f"остановка Codex не подтверждена: возможно, остался свой процесс PID {proc.pid}", file=sys.stderr)
 
 
-def _popen_options() -> dict:
-    if _is_windows():
-        return {"creationflags": _NEW_PROCESS_GROUP}
-    return {"start_new_session": True}
-
-
-def _answer_ok(last: Path) -> bool:
-    try:
-        return bool(last.read_bytes().decode("utf-8").strip())
-    except (OSError, UnicodeDecodeError):
-        return False
-
-
-def _communicate(argv: list[str], prompt: str, log, timeout: float, live: Path) -> int | None:
+def _communicate(argv: list[str], prompt: str, log, timeout: float, windows: bool) -> int | None:
     """Запуск и ожидание; код выхода обёртки при сбое, None - ребёнок завершился сам."""
+    live = log.name
     try:
-        proc = subprocess.Popen(
-            argv,
-            stdin=subprocess.PIPE,
-            stdout=log,
-            stderr=subprocess.STDOUT,
-            text=True,
-            encoding="utf-8",
-            shell=False,
-            **_popen_options(),
-        )
+        if windows:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                shell=False,
+                creationflags=_NEW_PROCESS_GROUP,
+            )
+        else:
+            proc = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                shell=False,
+                start_new_session=True,
+            )
     except OSError as exc:
         print(f"ошибка запуска Codex: {type(exc).__name__}: {exc.strerror}; лог: {live}", file=sys.stderr)
         return EXIT_FAIL
     try:
         proc.communicate(input=prompt, timeout=timeout)
     except subprocess.TimeoutExpired:
-        _stop_process(proc)
+        _stop_process(proc, windows)
         print(f"таймаут Codex: {timeout} с; лог: {live}", file=sys.stderr)
         return EXIT_TIMEOUT
     except KeyboardInterrupt:
-        _stop_process(proc)
+        _stop_process(proc, windows)
         print(f"отмена Codex; лог: {live}", file=sys.stderr)
         return EXIT_CANCEL
     except OSError as exc:
-        _stop_process(proc)
+        _stop_process(proc, windows)
         print(f"ошибка запуска Codex: {type(exc).__name__}; лог: {live}", file=sys.stderr)
         return EXIT_FAIL
     if proc.returncode != 0:
@@ -290,8 +273,8 @@ def _communicate(argv: list[str], prompt: str, log, timeout: float, live: Path) 
     return None
 
 
-def _run(args: argparse.Namespace, profile: RoleProfile, task: str, codex_bin: str) -> int:
-    out_dir = args.out_dir or _findings_root() / (args.label or args.role)
+def _run(args: argparse.Namespace, profile: RoleProfile, task: str, codex_bin: str, windows: bool) -> int:
+    out_dir = args.out_dir or state_dir(windows=windows) / "findings" / (args.label or args.role)
     try:
         live, last, log = _reserve_run(out_dir)
     except OSError as exc:
@@ -302,22 +285,28 @@ def _run(args: argparse.Namespace, profile: RoleProfile, task: str, codex_bin: s
     print(f"live: {live}\nlast: {last}", flush=True)
     instructions = profile.instructions.strip()
     prompt = f"{instructions}\n\n{task}" if instructions else task
-    argv = _build_argv(profile, args.cwd, last, args.sandbox, codex_bin)
+    argv = _build_argv(profile, args, last, codex_bin, windows)
     with log:
-        failed = _communicate(argv, prompt, log, args.timeout, live)
+        failed = _communicate(argv, prompt, log, args.timeout, windows)
     if failed is not None:
         return failed
-    if not _answer_ok(last):
+    try:
+        answer = last.read_bytes().decode("utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        answer = ""
+    if not answer:
         print(f"Codex не оставил непустой ответ: {last}; лог: {live}", file=sys.stderr)
         return EXIT_FAIL
     return EXIT_OK
 
 
-def main(argv: list[str] | None = None) -> int:
+def main(argv: list[str] | None = None, *, windows: bool = IS_WIN) -> int:
     try:
         args = _parse(argv)
         task = _read_task(args.task)
         profile = _load_profile(args.role)
+        if args.effort:
+            profile = replace(profile, effort=args.effort)
     except UsageError as exc:
         print(exc, file=sys.stderr)
         return EXIT_USAGE
@@ -327,7 +316,7 @@ def main(argv: list[str] | None = None) -> int:
     if not codex_bin:
         print("ошибка запуска Codex: codex не найден - проверьте установку и PATH", file=sys.stderr)
         return EXIT_FAIL
-    return _run(args, profile, task, codex_bin)
+    return _run(args, profile, task, codex_bin, windows)
 
 
 if __name__ == "__main__":

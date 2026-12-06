@@ -9,13 +9,24 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 import install
+import install_dependencies
+import tomllib
+from _common import IS_WIN
 from hook_spec import hook_text, is_stale_harness_hook, render_settings
-from install_files import link_target, same_path, same_tree
+from install_codex import check_mcp as check_google_mcp
+from install_codex import managed_hooks
+from install_files import InstallFiles, link_target, same_path, same_tree
+
+
+def _check_claude(home: Path) -> bool:
+    return os.path.lexists(home / ".claude" / "settings.json") or shutil.which("claude") is not None
 
 
 def _settings(home: Path) -> dict:
@@ -29,28 +40,18 @@ def check_link(home: Path, repo: Path, sources: dict) -> list[str]:
 
 
 def check_files(home: Path, repo: Path, sources: dict) -> list[str]:
-    pairs = [
-        (sources["digest"], home / ".claude" / "CLAUDE.md"),
-        (sources["codex_digest"], home / ".codex" / "AGENTS.md"),
-    ]
-    pairs += [(p, home / ".claude" / "agents" / p.name) for p in sources["agents"]]
-    pairs += [(p, home / ".codex" / "agents" / p.name) for p in sources["codex"]]
     problems = [
-        f"{target} differs from {source}"
-        for source, target in pairs
-        if not target.is_file() or target.read_bytes() != source.read_bytes()
+        f"{home / target} differs from harness/core"
+        for target, content in sources["core_files"].items()
+        if (target == install.GEMINI_DIGEST and link_target(home / target) is not None)
+        or not (home / target).is_file()
+        or (home / target).read_bytes() != content
     ]
-    retired = [
-        home / ".claude" / "agents" / f"{n}.md"
-        for n in install.LEGACY_ROLES
-        if n not in {p.stem for p in sources["agents"]}
+    return problems + [
+        f"retired role {home / path} present"
+        for path in install.retired_roles(sources["core_files"])
+        if os.path.lexists(home / path)
     ]
-    retired += [
-        home / ".codex" / "agents" / f"{n}.toml"
-        for n in install.LEGACY_ROLES
-        if n not in {p.stem for p in sources["codex"]}
-    ]
-    return problems + [f"retired role {p} present" for p in retired if p.exists()]
 
 
 def check_skills(home: Path, repo: Path, sources: dict) -> list[str]:
@@ -60,33 +61,68 @@ def check_skills(home: Path, repo: Path, sources: dict) -> list[str]:
         for name, source in sources["skills"].items()
         if not same_tree(source, canonical / name)
     ]
-    claude = home / ".claude" / "skills"
-    if link_target(claude) is None or not same_path(claude, canonical):
-        problems.append(f"{home / '.claude' / 'skills'} is not a link to {canonical}")
+    for relative in install.SKILL_LINKS:
+        link = home / relative
+        if link_target(link) is None or not same_path(link, canonical):
+            problems.append(f"{link} is not a link to {canonical}")
     codex = home / ".codex" / "skills"
     problems += [f"retired skill {p} present" for p in install.retired_skills(home, sources["skills"])]
     return problems + [f"duplicate skill {codex / n}" for n, s in sources["skills"].items() if same_tree(codex / n, s)]
 
 
-def check_hooks(home: Path, repo: Path, sources: dict) -> list[str]:
-    expected = render_settings(sources["template"], home=home, repo=repo, windows=sys.platform == "win32")
-    hooks = _settings(home).get("hooks") or {}
+def _check_codex_hooks(home: Path, expected: dict) -> list[str]:
+    codex = install.read_json_object(home / ".codex" / "hooks.json") or {}
+    hooks = codex.get("hooks") or {}
+    managed = managed_hooks(home, expected)
     problems = []
+    for event in dict.fromkeys((*hooks, *managed)):
+        wanted = managed.get(event, [])
+        actual = []
+        for group in hooks.get(event, []):
+            owned = [handler for handler in group.get("hooks", []) if is_stale_harness_hook(handler)]
+            if owned:
+                actual.append({**group, "hooks": owned})
+        current_commands = {hook_text(handler) for group in wanted for handler in group["hooks"]}
+        if any(hook_text(handler) not in current_commands for group in actual for handler in group["hooks"]):
+            problems.append(f"codex hooks.json: legacy {event}")
+        elif actual != wanted:
+            problems.append(f"codex hooks.json: {event} differs from the expected hooks")
+    return problems
+
+
+def check_hooks(home: Path, repo: Path, sources: dict) -> list[str]:
+    expected = render_settings(sources["template"], home=home, repo=repo, windows=IS_WIN)
+    problems = _check_codex_hooks(home, expected)
+    antigravity = install.read_json_object(home / install.ANTIGRAVITY_HOOKS) or {}
+    if antigravity.get("harness") != install.antigravity_hooks(home):
+        problems.append("antigravity hooks.json: harness differs from the expected hooks")
+    if not _check_claude(home):
+        return problems
+    hooks = _settings(home).get("hooks") or {}
     for event in set(hooks) | set(expected["hooks"]):
         want = [h for e in expected["hooks"].get(event, []) for h in e["hooks"]]
         got = [h for e in hooks.get(event, []) for h in e.get("hooks", []) if is_stale_harness_hook(h)]
         if got != want:
             problems.append(f"{event}: own hooks {[hook_text(h) for h in got]} != {[hook_text(h) for h in want]}")
-    codex = install.read_json_object(home / ".codex" / "hooks.json") or {}
-    problems += [
-        f"codex hooks.json: legacy {event}"
-        for event, entries in (codex.get("hooks") or {}).items()
-        if any(is_stale_harness_hook(h) for e in entries for h in e.get("hooks", []))
-    ]
     return problems
 
 
-def check_settings(home: Path, repo: Path, sources: dict) -> list[str]:
+def validate_ext(home: Path, repo: Path) -> list[str]:
+    try:
+        content = install.opencode_digest(repo / "harness" / "core")
+        if content is None:
+            return []
+        path = InstallFiles(home, repo).check(home / install.OPENCODE_RULES)
+        if link_target(path) is not None or path.read_bytes() != content:
+            return [f"{path}: differs from the harness digest"]
+    except FileNotFoundError as error:
+        return [f"{error.filename}: {error.strerror}"]
+    except (OSError, ValueError) as error:
+        return [str(error)]
+    return []
+
+
+def _check_claude_settings(home: Path, sources: dict) -> list[str]:
     data = _settings(home)
     permissions, auto = data.get("permissions") or {}, data.get("autoMode") or {}
     owner_rules = [r for r in sources["template"]["autoMode"]["soft_deny"] if r != "$defaults"]
@@ -106,6 +142,15 @@ def check_settings(home: Path, repo: Path, sources: dict) -> list[str]:
     return [f"settings: {name}" for name, ok in facts.items() if not ok]
 
 
+def check_settings(home: Path, repo: Path, sources: dict) -> list[str]:
+    problems = _check_claude_settings(home, sources) if _check_claude(home) else []
+    config_path = home / ".codex" / "config.toml"
+    config = tomllib.loads(config_path.read_text(encoding="utf-8")) if config_path.is_file() else {}
+    if config.get("compact_prompt") != sources["compact_prompt"]:
+        problems.append("codex config.toml: compact_prompt differs from harness/core")
+    return problems
+
+
 def check_git(home: Path, repo: Path, sources: dict) -> list[str]:
     result = subprocess.run(
         ["git", "-C", str(repo), "config", "--local", "--get-all", "core.hooksPath"],
@@ -119,7 +164,29 @@ def check_git(home: Path, repo: Path, sources: dict) -> list[str]:
     return [f"core.hooksPath still set ({result.returncode}): {result.stdout.strip()}"]
 
 
-CHECKS = (check_link, check_files, check_skills, check_hooks, check_settings, check_git)
+def check_dependencies(home: Path, repo: Path, sources: dict) -> list[str]:
+    return install_dependencies.dependency_problems(home, repo)
+
+
+def check_ext(home: Path, repo: Path, sources: dict) -> list[str]:
+    return validate_ext(home, repo)
+
+
+def check_mcp(home: Path, repo: Path, sources: dict) -> list[str]:
+    return check_google_mcp(home, install.read_json_object)
+
+
+CHECKS = (
+    check_link,
+    check_files,
+    check_skills,
+    check_hooks,
+    check_settings,
+    check_mcp,
+    check_git,
+    check_dependencies,
+    check_ext,
+)
 
 
 def validate(home: Path, repo: Path) -> dict:

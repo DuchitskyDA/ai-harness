@@ -52,7 +52,7 @@ harness/**/*.pyc
 harness/**/.pytest_cache/
 harness/**/runtime/state/
 harness/**/tmp/
-# Локальные журналы: ложные отказы сторожа и уборки баз
+# Локальные журналы бидов: ложные отказы сторожа (harness-6ywz) и уборки баз
 harness/guard-misfires.tsv
 harness/groom-*.tsv
 
@@ -74,12 +74,15 @@ harness/groom-*.tsv
 harness/runtime-schema/
 
 # Скиллы, которые Claude Code синхронизирует из аккаунта в ~/.claude/skills;
-# при junction-раскладке они физически оседают в этом клоне.
+# при junction-раскладке они физически оседают в этом клоне (harness-x8j).
 claude/skills/synced/
 
-# Локальная база beads оснастки (Dolt, бэкапы, хуки): beads снят, в историю не попадает.
+# Локальная база beads оснастки (Dolt, бэкапы, хуки): beads снят 30.10,
+# база лежит на диске до решения владельца, в историю не попадает.
 harness/.beads/
 
-# Локальные секреты (ключи, токены): только на машине, никогда в Git.
-**/secrets.env
-**/.env
+# Local configuration and dependencies
+node_modules/
+.pytest-tmp/
+/harness/secrets.env
+/harness/ui/projects/

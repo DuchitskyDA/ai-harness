@@ -3,6 +3,11 @@ name: harness tests
 on:
   push:
     branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
 
 defaults:
   run:
@@ -25,21 +30,17 @@ jobs:
       - name: Install pytest
         run: pip install pytest PyYAML
 
-      - name: Ensure jq is available
-        run: |
-          if command -v jq >/dev/null 2>&1; then
-            echo "jq already present: $(command -v jq)"
-          elif [ "$RUNNER_OS" = "macOS" ]; then
-            brew install jq
-          elif [ "$RUNNER_OS" = "Windows" ]; then
-            choco install jq -y
-          else
-            echo "Unhandled RUNNER_OS=$RUNNER_OS for jq install" >&2
-            exit 1
-          fi
+      - name: Check jq
+        run: jq --version
 
       - name: Install preset dependencies
         run: npm ci --prefix harness/presets/ts
+
+      - name: Install UI dependencies
+        run: npm ci --prefix harness/ui
+
+      - name: Install Chromium for UI tests
+        run: npx --prefix harness/ui playwright-core install --with-deps chromium
 
       - name: Run harness test suite
         env:
@@ -50,3 +51,9 @@ jobs:
 
       - name: Run preset test suite
         run: node --test "harness/presets/ts/test/*.test.mjs"
+
+      - name: Run UI test suite
+        run: npm test --prefix harness/ui
+
+      - name: Run answer blocks test suite
+        run: npm test --prefix plugins/harness-local/plugins/harness-pult

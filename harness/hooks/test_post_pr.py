@@ -38,8 +38,8 @@ def event(command, stdout=""):
         ),
         (
             "glab mr create --target-branch develop",
-            "!9 x\nhttps://git.example.com/a/b/-/merge_requests/9\n",
-            "https://git.example.com/a/b/-/merge_requests/9",
+            "!9 x\nhttps://git.example.invalid/a/b/-/merge_requests/9\n",
+            "https://git.example.invalid/a/b/-/merge_requests/9",
         ),
         ("glab mr update 9 --description x", "", "<ссылка на PR или MR>"),
     ],
@@ -54,3 +54,8 @@ def test_pr_commands_get_check(command, stdout, url):
 @pytest.mark.parametrize("command", ["gh pr view 15", "echo gh pr create", "git push", "gh pr list"])
 def test_other_commands_silent(command):
     assert hook.handle(event(command)) is None
+
+
+@pytest.mark.parametrize("fields", [{"tool_input": ["gh pr create"]}, {"tool_name": "apply_patch"}])
+def test_unrecognized_shell_input_is_silent(fields):
+    assert hook.handle({**event("gh pr create"), **fields}) is None

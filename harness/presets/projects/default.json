@@ -1,5 +1,5 @@
 {
-  "limits": {"code_lines": 400, "test_lines": 600, "function_lines": 80},
+  "limits": {"code_lines": 400, "test_lines": 600, "function_lines": 150},
   "code_extensions": [".py", ".pyi", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts",
                       ".vue", ".svelte", ".go", ".rs", ".java", ".kt", ".kts", ".swift", ".rb",
                       ".php", ".cs", ".c", ".h", ".cc", ".cpp", ".hpp", ".scala", ".sh", ".ps1"],

@@ -56,6 +56,18 @@ def test_powershell_push(repo):
     assert hook.handle(event("git push", repo, tool="PowerShell"), toplevel=lambda d: d)
 
 
+def test_codex_shell_gives_same_watch_command(repo):
+    claude = event("git push", repo)
+    codex = {**claude, "session_id": "01900000-0000-7000-8000-000000000001", "tool_response": ""}
+    assert hook.handle(codex, toplevel=lambda d: d) == hook.handle(claude, toplevel=lambda d: d)
+
+
+@pytest.mark.parametrize("fields", [{"tool_input": ["git push"]}, {"tool_name": "apply_patch"}])
+def test_unrecognized_shell_input_is_silent(repo, fields):
+    payload = {**event("git push", repo), **fields}
+    assert hook.handle(payload, toplevel=lambda d: d) is None
+
+
 @pytest.mark.parametrize(
     "command",
     ["git status", "git push --dry-run", "echo git push", "git log --grep push"],

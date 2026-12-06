@@ -2,6 +2,7 @@
 
 import ast
 import re
+import subprocess
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -80,15 +81,24 @@ RETIRED = {
     "beads_sync",
 }
 OLD_PATHS = {"agent_profiles.py", "inspect_runtime.py", "cli_smoke.py", "runner.py"}
+# beads снят из оснастки 30.10: исходники трекера, шима и скилла не возвращаются в git.
+RETIRED_TRACKED = (
+    "harness/bdshim",
+    "beads-toolchain",
+    "harness/bd.json",
+    "harness/runtime/beads_sync.py",
+    "harness/.beads",
+    "claude/skills/beads",
+)
 RETIRED_BD_CODE = re.compile(r"\bbd_platform\b|\bensure_bd\b|bdshim|bd\.json|beads_sync")
 ENTRYPOINTS = [
     "install.py",
     "install_repo.py",
     "install_files.py",
+    "install_dependencies.py",
     "validate_install.py",
     "hook_spec.py",
     "codex.py",
-    "install_auto_mode.py",
     "hooks/session_start.py",
     "hooks/notification.py",
     "hooks/session_end.py",
@@ -149,6 +159,14 @@ def test_default_kernel_discovery_does_not_import_retired_compiler():
         if not any(part in {"runtime", "staging", "ui", "presets"} for part in p.relative_to(HARNESS).parts)
     ]
     assert legacy_edges(tests) == []
+
+
+def test_retired_beads_not_tracked():
+    # git ls-files, а не exists: локальная база harness/.beads остаётся на диске до решения владельца
+    tracked = subprocess.run(
+        ["git", "ls-files", "--", *RETIRED_TRACKED], cwd=ROOT, capture_output=True, text=True, check=True
+    ).stdout.split()
+    assert tracked == []
 
 
 def test_entrypoints_do_not_use_bd():

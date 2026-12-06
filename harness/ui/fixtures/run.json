@@ -1,0 +1,39 @@
+{
+  "version": 1,
+  "bead": "demo-1",
+  "project": "demo",
+  "stand": "local",
+  "kind": "slice",
+  "startedAt": "2026-10-08T10:00:00Z",
+  "finishedAt": "2026-10-08T10:04:30Z",
+  "summary": [
+    "Срез: главная после входа и фильтр списка заявок.",
+    "Стенд local поднят как ui-demo-1, миграции и демо-сид прошли, вход сделал stand up.",
+    "Главная открывается, в шапке имя демо-пользователя.",
+    "Фильтр «На согласовании» оставляет в списке черновики.",
+    "Карта: Главная - проверено, Список заявок - сломано."
+  ],
+  "scenarios": [
+    {
+      "feature": "Главная",
+      "title": "Главная после входа",
+      "status": "passed",
+      "steps": [
+        { "kind": "given", "text": "stand up выполнил вход демо-пользователем", "status": "passed", "shot": null },
+        { "kind": "when", "text": "пользователь открывает главную страницу", "status": "passed", "shot": "shots/01-02-home.png" },
+        { "kind": "then", "text": "в шапке видно имя демо-пользователя", "status": "passed", "shot": "shots/01-03-header.png" }
+      ]
+    },
+    {
+      "feature": "Список заявок",
+      "title": "Фильтр по статусу",
+      "status": "failed",
+      "note": "в списке остались заявки в статусе «Черновик»",
+      "steps": [
+        { "kind": "given", "text": "в системе есть заявки в разных статусах", "status": "passed", "shot": "shots/02-01-requests.png" },
+        { "kind": "when", "text": "пользователь выбирает фильтр «На согласовании»", "status": "passed", "shot": "shots/02-02-filter.png" },
+        { "kind": "then", "text": "в списке остаются только заявки на согласовании", "status": "failed", "shot": "shots/02-03-result.png", "note": "две строки «Черновик»" }
+      ]
+    }
+  ]
+}

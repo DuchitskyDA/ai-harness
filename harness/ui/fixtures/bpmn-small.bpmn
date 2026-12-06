@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Маленькая схема для bpmn.test.mjs: XOR, OR, цикл (G2 -> A), две дорожки, сирота U. -->
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" id="Defs_1">
+  <bpmn:collaboration id="Collab_1">
+    <bpmn:participant id="Part_1" name="Отдел снабжения" processRef="P1" />
+  </bpmn:collaboration>
+  <bpmn:process id="P1" name="Заявка" isExecutable="false">
+    <bpmn:laneSet id="LaneSet_1">
+      <bpmn:lane id="L1" name="Инициатор">
+        <bpmn:flowNodeRef>S</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>A</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>G1</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>J1</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>O1</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>C</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>O2</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>E</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>U</bpmn:flowNodeRef>
+      </bpmn:lane>
+      <bpmn:lane id="L2" name="Согласующий">
+        <bpmn:flowNodeRef>B</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>G2</bpmn:flowNodeRef>
+        <bpmn:flowNodeRef>D</bpmn:flowNodeRef>
+      </bpmn:lane>
+    </bpmn:laneSet>
+    <bpmn:startEvent id="S" name="Старт" />
+    <bpmn:task id="A" name="Создать &#34;заявку&#34;" />
+    <bpmn:exclusiveGateway id="G1" name="Нужно согласование?" />
+    <bpmn:task id="B" name="Согласовать" />
+    <bpmn:exclusiveGateway id="G2" name="Решение" />
+    <bpmn:exclusiveGateway id="J1" />
+    <bpmn:inclusiveGateway id="O1" name="Что поставить?" />
+    <bpmn:task id="C" name="Поставить&#10;товар" />
+    <bpmn:task id="D" name="Поставить услугу" />
+    <bpmn:inclusiveGateway id="O2" />
+    <bpmn:endEvent id="E" name="Готово" />
+    <bpmn:task id="U" name="Сирота" />
+    <bpmn:sequenceFlow id="f1" sourceRef="S" targetRef="A" />
+    <bpmn:sequenceFlow id="f2" sourceRef="A" targetRef="G1" />
+    <bpmn:sequenceFlow id="f3" name="Да" sourceRef="G1" targetRef="B" />
+    <bpmn:sequenceFlow id="f4" name="Нет" sourceRef="G1" targetRef="J1" />
+    <bpmn:sequenceFlow id="f5" sourceRef="B" targetRef="G2" />
+    <bpmn:sequenceFlow id="f6" name="Согласовано" sourceRef="G2" targetRef="J1" />
+    <bpmn:sequenceFlow id="f7" name="На доработку" sourceRef="G2" targetRef="A" />
+    <bpmn:sequenceFlow id="f8" sourceRef="J1" targetRef="O1" />
+    <bpmn:sequenceFlow id="f9" sourceRef="O1" targetRef="C" />
+    <bpmn:sequenceFlow id="f10" sourceRef="O1" targetRef="D" />
+    <bpmn:sequenceFlow id="f11" sourceRef="C" targetRef="O2" />
+    <bpmn:sequenceFlow id="f12" sourceRef="D" targetRef="O2" />
+    <bpmn:sequenceFlow id="f13" sourceRef="O2" targetRef="E" />
+    <bpmn:sequenceFlow id="f14" sourceRef="U" targetRef="E" />
+    <bpmn:textAnnotation id="TA_1"><bpmn:text>Пояснение &lt;к&gt; схеме</bpmn:text></bpmn:textAnnotation>
+    <bpmn:association id="As_1" sourceRef="A" targetRef="TA_1" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="Diagram_1">
+    <bpmndi:BPMNPlane id="Plane_1" bpmnElement="Collab_1">
+      <bpmndi:BPMNShape id="Shape_S" bpmnElement="S"><dc:Bounds x="10" y="10" width="36" height="36" /></bpmndi:BPMNShape>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>

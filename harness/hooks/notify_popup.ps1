@@ -1,5 +1,5 @@
 ﻿<#
-Окно-алерт владельцу поверх всех окон. Запускает notification.py
+Окно-алерт владельцу поверх всех окон (harness-u2rz). Запускает notification.py
 отсоединённо: powershell.exe -File notify_popup.ps1 -Title <b64> -Body <b64>
 -Session <SHA-256 hex session_id> [-FocusPid <pid claude.exe> -FocusBorn <FILETIME>].
 Windows PowerShell 5.1: WinForms + Add-Type C# 5.

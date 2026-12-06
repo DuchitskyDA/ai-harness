@@ -17,6 +17,11 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
+if __package__:
+    pass
+else:
+    pass
+
 DEFAULTS = "$defaults"
 BOM = "\ufeff"
 LOCK_WAIT = 10.0
@@ -35,7 +40,7 @@ def change(allow: list[str], action: str, rule: str) -> tuple[list[str], str]:
 
 
 def _try_lock(fileno: int) -> None:
-    if os.name == "nt":
+    if sys.platform == "win32":
         import msvcrt
 
         msvcrt.locking(fileno, msvcrt.LK_NBLCK, 1)
@@ -46,7 +51,7 @@ def _try_lock(fileno: int) -> None:
 
 
 def _unlock(fileno: int) -> None:
-    if os.name == "nt":
+    if sys.platform == "win32":
         import msvcrt
 
         msvcrt.locking(fileno, msvcrt.LK_UNLCK, 1)
