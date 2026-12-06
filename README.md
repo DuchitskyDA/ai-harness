@@ -79,3 +79,7 @@ npm test --prefix plugins/harness-local/plugins/harness-pult
 - For installation, have Python, Git, and Node.js/npm on `PATH`. If Claude Code is on `PATH`, the installer also calls `claude auto-mode defaults` and merges `~/.claude/settings.json`; otherwise it skips Claude settings and installs the other runtimes. Install and authenticate the agent runtimes you intend to use separately.
 - For UI verification, provision Playwright Chromium and configure your own application's front-end and stands. The public checkout contains only synthetic project fixtures for tests.
 - Optional decision gates need a Google AI Studio key. GitHub and GitLab operations need their respective authenticated CLIs. To use GitHub screenshot uploads, configure your own assets repository in `harness/pr_assets.py`.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
